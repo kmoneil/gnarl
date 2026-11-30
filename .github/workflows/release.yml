@@ -46,17 +46,18 @@ jobs:
             echo "Set .version in build.zig.zon to ${GITHUB_REF_NAME#v} on main and tag that commit." >&2
             exit 1
           fi
-      # zigvet, a released binary checked against its release's checksums,
+      # zigvet, a released binary held to the digest pinned here,
       # as ci.yml installs it.
       - name: install zigvet
         env:
           GH_TOKEN: ${{ github.token }}
-          ZIGVET: v0.19.0
+          ZIGVET: v0.45.1
+          ZIGVET_SHA256: 21282f2411aeda19bee4434ccc41c69ec44ad575bfa20bcce35d8798579da773
         run: |
           dir="$RUNNER_TEMP/zigvet"
-          gh release download "$ZIGVET" --repo kmoneil/zigvet --pattern zigvet-linux-amd64 --pattern SHA256SUMS --dir "$dir"
+          gh release download "$ZIGVET" --repo kmoneil/zigvet --pattern zigvet-linux-amd64 --dir "$dir"
           cd "$dir"
-          grep ' zigvet-linux-amd64$' SHA256SUMS | sha256sum -c -
+          echo "$ZIGVET_SHA256  zigvet-linux-amd64" | sha256sum -c -
           mv zigvet-linux-amd64 zigvet && chmod +x zigvet
           echo "$dir" >> "$GITHUB_PATH"
       # zigdep, a released binary held to the digest pinned here, as ci.yml
