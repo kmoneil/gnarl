@@ -1437,6 +1437,12 @@ test "--diff: the functions a change touched, before and after, worse first" {
         \\
     ++ thresholds_line, "");
     try expectRun(proj, &.{ "--diff", "nope" }, 2, "No function touched since nope.\n", "gnarl: nope: not a commit git knows here\n");
+
+    // Inside .git, git says it is in no work tree by printing `false`, and
+    // exits 0 all the same.
+    var dot_git = try proj.openDir(io, ".git", .{});
+    defer dot_git.close(io);
+    try expectRun(dot_git, &.{ "--diff", "HEAD" }, 2, "No function touched since HEAD.\n", "gnarl: --diff: the current directory is not in a git work tree\n");
 }
 
 test "a reader that stops early ends the report quietly" {

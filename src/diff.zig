@@ -139,6 +139,19 @@ fn git(arena: Allocator, io: Io, argv: []const []const u8) Allocator.Error!?Git 
     return .{ .ok = ok, .stdout = r.stdout, .stderr = r.stderr };
 }
 
+/// Whether `git rev-parse --is-inside-work-tree` answered yes. Inside a
+/// repository's .git directory it exits 0 all the same and says `false`.
+fn inWorkTree(answer: Git) bool {
+    return answer.ok and std.mem.eql(u8, std.mem.trimEnd(u8, answer.stdout, "\r\n"), "true");
+}
+
+test "inWorkTree: yes is `true`, not the exit status alone" {
+    try std.testing.expect(inWorkTree(.{ .ok = true, .stdout = "true\n", .stderr = "" }));
+    try std.testing.expect(inWorkTree(.{ .ok = true, .stdout = "true\r\n", .stderr = "" }));
+    try std.testing.expect(!inWorkTree(.{ .ok = true, .stdout = "false\n", .stderr = "" }));
+    try std.testing.expect(!inWorkTree(.{ .ok = false, .stdout = "", .stderr = "fatal: not a git repository\n" }));
+}
+
 /// The .zig files the change from `ref` to the work tree touches under
 /// `paths`, sorted, as walk would list them (no hidden or build-output
 /// paths, nothing `excludes` leaves out). Null when git cannot say; why is
@@ -148,7 +161,7 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
         try said.fail("--diff", "git is not there to ask what changed", .{});
         return null;
     };
-    if (!inside.ok) {
+    if (!inWorkTree(inside)) {
         try said.fail("--diff", "the current directory is not in a git work tree", .{});
         return null;
     }
