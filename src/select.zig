@@ -31,7 +31,7 @@ pub const Selector = union(enum) {
     pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!Selector {
         if (std.mem.findScalarLast(u8, text, ':')) |colon| {
             if (colon > 0) if (lineOrRange(text[colon + 1 ..])) |lines| {
-                return .{ .at = .{ .path = try std.fs.path.resolveAlloc(arena, &.{text[0..colon]}), .line = lines[0], .last = lines[1] } };
+                return .{ .at = .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{text[0..colon]}), .line = lines[0], .last = lines[1] } };
             };
         }
         return .{ .name = text };
@@ -148,7 +148,7 @@ test "Selector: path:line, or a name" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const at = (try Selector.parse(arena, "./src/a.zig:12")).at;
-    try std.testing.expectEqualStrings(try std.fs.path.resolveAlloc(arena, &.{"src/a.zig"}), at.path);
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.resolveAlloc(arena, &.{"src/a.zig"}), at.path);
     try std.testing.expectEqual(12, at.line);
     try std.testing.expectEqualStrings("Validator.record", (try Selector.parse(arena, "Validator.record")).name);
     try std.testing.expectEqualStrings("a.zig:", (try Selector.parse(arena, "a.zig:")).name);

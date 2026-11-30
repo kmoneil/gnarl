@@ -16,8 +16,8 @@ const doc_path = "docs/output.md";
 /// The names a section of the document lists: each `name` in backticks
 /// at the start of a list item, and those after it joined by `, ` (as in
 /// `- `line`, `column`: ...`).
-fn listed(arena: Allocator, doc: []const u8, heading: []const u8) !std.StringArrayHashMapUnmanaged(void) {
-    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+fn listed(arena: Allocator, doc: []const u8, heading: []const u8) !std.array_hash_map.String(void) {
+    var names: std.array_hash_map.String(void) = .empty;
     const start = (std.mem.find(u8, doc, heading) orelse return error.NoSection) + heading.len;
     const end = if (std.mem.findPos(u8, doc, start, "\n## ")) |e| e else doc.len;
     var it = std.mem.splitScalar(u8, doc[start..end], '\n');
@@ -37,7 +37,7 @@ fn listed(arena: Allocator, doc: []const u8, heading: []const u8) !std.StringArr
 }
 
 /// Every object key anywhere in `value`.
-fn keys(arena: Allocator, value: std.json.Value, out: *std.StringArrayHashMapUnmanaged(void)) !void {
+fn keys(arena: Allocator, value: std.json.Value, out: *std.array_hash_map.String(void)) !void {
     switch (value) {
         .object => |object| {
             var it = object.iterator();
@@ -62,7 +62,7 @@ fn expectSame(arena: Allocator, doc: []const u8, heading: []const u8, also: ?[]c
         for (more.keys()) |name| try known.put(arena, name, {});
     }
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
-    var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var found: std.array_hash_map.String(void) = .empty;
     try keys(arena, value, &found);
     var ok = true;
     for (found.keys()) |key| if (!known.contains(key)) {

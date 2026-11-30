@@ -451,7 +451,7 @@ fn writeMarkdownTable(w: *Writer, rows: []const Row) Writer.Error!void {
         }
         var buffer: [16]u8 = undefined;
         try w.writeByte(' ');
-        try writeCode(w, row.path, std.fmt.bufPrint(&buffer, ":{d}", .{row.line}) catch unreachable);
+        try writeCode(w, row.path, std.mem.print(&buffer, ":{d}", .{row.line}) catch unreachable);
         try w.writeAll(" | ");
         try writeCode(w, row.name, "");
         try w.writeAll(" |\n");

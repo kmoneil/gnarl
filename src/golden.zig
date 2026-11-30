@@ -104,7 +104,7 @@ test "every fixture's functions measure as its golden table says" {
 
     var failed = false;
     for (fixtures) |fixture| {
-        const table = try std.fmt.allocPrint(arena, "{s}.txt", .{fixture.name[0 .. fixture.name.len - ".zig".len]});
+        const table = try arena.print("{s}.txt", .{fixture.name[0 .. fixture.name.len - ".zig".len]});
         if (test_options.update) {
             try dir.writeFile(io, .{ .sub_path = table, .data = fixture.table });
             continue;

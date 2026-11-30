@@ -37,7 +37,7 @@ pub const Messages = struct {
 
     /// Adds an error about `path`.
     pub fn fail(m: *Messages, path: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
-        try m.add(.{ .level = .@"error", .path = path, .text = try std.fmt.allocPrint(m.arena, fmt, args) });
+        try m.add(.{ .level = .@"error", .path = path, .text = try m.arena.print(fmt, args) });
     }
 
     pub fn errors(m: Messages) usize {

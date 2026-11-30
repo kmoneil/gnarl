@@ -275,7 +275,7 @@ fn testCodeOf(arena: Allocator, tree: *const Ast, index: LineIndex, function: fu
     var used_at: std.ArrayList(u32) = .empty;
     for (r.uses) |use| {
         const line = index.ofToken(tree, use).line;
-        if (used_at.getLastOrNull() != line) try used_at.append(arena, line);
+        if (used_at.last() != line) try used_at.append(arena, line);
     }
     if (r.node == function.node) return .{ .in = null, .used_at = used_at.items };
     var name: std.ArrayList(u8) = .empty;
@@ -388,7 +388,7 @@ pub const Search = struct {
                     try said.add(.{
                         .level = .note,
                         .path = text,
-                        .text = try std.fmt.allocPrint(arena, "explained the function of exactly that name; {d} more end{s} with it:", .{ n, if (n == 1) "s" else "" }),
+                        .text = try arena.print("explained the function of exactly that name; {d} more end{s} with it:", .{ n, if (n == 1) "s" else "" }),
                         .more = try places(arena, found.partial.items),
                     });
                 }
@@ -406,7 +406,7 @@ pub const Search = struct {
             try said.add(.{
                 .level = .@"error",
                 .path = text,
-                .text = try std.fmt.allocPrint(arena, "{d} functions answer to that name; name one by path:line:", .{matches.len}),
+                .text = try arena.print("{d} functions answer to that name; name one by path:line:", .{matches.len}),
                 .more = try places(arena, matches),
             });
         }
@@ -417,7 +417,7 @@ pub const Search = struct {
 /// `path:line  name` for each of `explanations`.
 fn places(arena: Allocator, explanations: []const Explanation) Allocator.Error![]const []const u8 {
     const out = try arena.alloc([]const u8, explanations.len);
-    for (explanations, out) |e, *line| line.* = try std.fmt.allocPrint(arena, "{s}:{d}  {s}", .{ e.path, e.line, e.name });
+    for (explanations, out) |e, *line| line.* = try arena.print("{s}:{d}  {s}", .{ e.path, e.line, e.name });
     return out;
 }
 
@@ -725,7 +725,7 @@ fn writeDelimited(w: *Writer, kind: formats.Delimited, explanations: []const Exp
         try row.put("params", "weighted", "", e.params.weighted, "");
         for (e.params.each) |p| {
             var buffer: [512]u8 = undefined;
-            const item = std.fmt.bufPrint(&buffer, "{s}: {s}", .{ p.name, p.type }) catch p.name;
+            const item = std.mem.print(&buffer, "{s}: {s}", .{ p.name, p.type }) catch p.name;
             try row.put("params", item, "", p.weight, p.why);
         }
         try putTally(row, e);
@@ -794,7 +794,7 @@ fn writeTallyMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
 fn putRegions(row: Item, e: Explanation) Writer.Error!void {
     var buffer: [24]u8 = undefined;
     for (e.regions) |r| {
-        const at = std.fmt.bufPrint(&buffer, "{d}-{d}", .{ r.first_line, r.last_line }) catch unreachable;
+        const at = std.mem.print(&buffer, "{d}-{d}", .{ r.first_line, r.last_line }) catch unreachable;
         inline for (.{ "cyclomatic", "cognitive", "lines", "nesting" }) |field| try row.put("region", field, at, @field(r, field), r.text);
     }
     if (e.range) |range| try putRange(row, "range", range);
@@ -805,7 +805,7 @@ fn putRegions(row: Item, e: Explanation) Writer.Error!void {
 /// `suggestion` for one worth lifting out.
 fn putRange(row: Item, metric: []const u8, range: Range) Writer.Error!void {
     var buffer: [24]u8 = undefined;
-    const at = std.fmt.bufPrint(&buffer, "{d}-{d}", .{ range.first_line, range.last_line }) catch unreachable;
+    const at = std.mem.print(&buffer, "{d}-{d}", .{ range.first_line, range.last_line }) catch unreachable;
     inline for (.{ "cyclomatic", "cognitive", "depth", "lines", "nesting" }) |field| try row.put(metric, field, at, @field(range, field), "");
     for (range.leaving) |l| try row.putAt(metric, l.construct, l.line, l.column, 1, "leaves the lines");
     for (range.needs) |n| try row.put(metric, "needs", at, 1, n.name);
@@ -929,8 +929,8 @@ const RegionRows = struct {
 
 /// A region's lines, as `12` or `12-30`.
 fn lineSpan(buffer: []u8, r: Region) []const u8 {
-    if (r.first_line == r.last_line) return std.fmt.bufPrint(buffer, "{d}", .{r.first_line}) catch unreachable;
-    return std.fmt.bufPrint(buffer, "{d}-{d}", .{ r.first_line, r.last_line }) catch unreachable;
+    if (r.first_line == r.last_line) return std.mem.print(buffer, "{d}", .{r.first_line}) catch unreachable;
+    return std.mem.print(buffer, "{d}-{d}", .{ r.first_line, r.last_line }) catch unreachable;
 }
 
 /// A region's first line, cut to a width a table row can carry.
@@ -1055,7 +1055,7 @@ const Item = struct {
 
     fn putAt(r: Item, metric: []const u8, item: []const u8, line: u32, column: u32, value: u32, why: []const u8) Writer.Error!void {
         var buffer: [24]u8 = undefined;
-        try r.put(metric, item, std.fmt.bufPrint(&buffer, "{d}:{d}", .{ line, column }) catch unreachable, value, why);
+        try r.put(metric, item, std.mem.print(&buffer, "{d}:{d}", .{ line, column }) catch unreachable, value, why);
     }
 };
 
@@ -1519,7 +1519,7 @@ test "suggestions: for a function over a limit, the cuts worth making, best firs
     try std.testing.expectEqualStrings("n", best.gives[0].name);
     var out: Writer.Allocating = .init(arena);
     try write(&out.writer, .text, found.explanations, .{ .version = "0.0.0" });
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "worth lifting out, best first; --explain path:A-B says more of each:\n  5-7  a function of cyclomatic 3, cognitive 3, params 3; route keeps cyclomatic 3, cognitive 3; gives back n\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "worth lifting out, best first; --explain path:A-B says more of each:\n  5-7  a function of cyclomatic 3, cognitive 3, params 3; route keeps cyclomatic 3, cognitive 3; gives back n\n") != null);
 }
 
 test "write: Markdown and JSON" {
@@ -1590,7 +1590,7 @@ test "write: a flat dispatch says its cyclomatic is held to no limit, in every f
     }) |case| {
         var out: Writer.Allocating = .init(arena);
         try write(&out.writer, case[0], explanations, .{ .version = "0.0.0" });
-        if (std.mem.indexOf(u8, out.written(), case[1]) == null) {
+        if (std.mem.find(u8, out.written(), case[1]) == null) {
             std.debug.print("{t}: no {s} in:\n{s}\n", .{ case[0], case[1], out.written() });
             return error.TestUnexpectedResult;
         }
@@ -1655,7 +1655,7 @@ test "write: what makes a function test code, in every format" {
     }) |case| {
         var out: Writer.Allocating = .init(arena);
         try write(&out.writer, case[0], explanations, .{ .version = "0.0.0" });
-        if (std.mem.indexOf(u8, out.written(), case[1]) == null) {
+        if (std.mem.find(u8, out.written(), case[1]) == null) {
             std.debug.print("{t}: no {s} in:\n{s}\n", .{ case[0], case[1], out.written() });
             return error.TestUnexpectedResult;
         }

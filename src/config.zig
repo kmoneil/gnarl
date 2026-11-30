@@ -130,7 +130,7 @@ pub fn parse(
         inline for (comptime std.enums.values(Metric)) |metric| {
             if (@field(overrides, @tagName(metric))) |limit| {
                 if (limit.warning) |w| if (limit.critical) |c| if (w >= c) {
-                    problem.message = try std.fmt.allocPrint(arena, "thresholds.{s}.{s}: the warning limit, {d}, is not below the critical one, {d}", .{ @tagName(class), @tagName(metric), w, c });
+                    problem.message = try arena.print("thresholds.{s}.{s}: the warning limit, {d}, is not below the critical one, {d}", .{ @tagName(class), @tagName(metric), w, c });
                     return error.Invalid;
                 };
                 @field(t, @tagName(metric)) = limit;
@@ -146,11 +146,11 @@ fn release(arena: Allocator, given: ?[]const u8, problem: *Problem) error{ OutOf
     const text = given orelse return null;
     const version = std.SemanticVersion.parse(text) catch null;
     if (version == null or version.?.pre != null or version.?.build != null) {
-        problem.message = try std.fmt.allocPrint(arena, ".gnarl = \"{s}\" is not a release: write one as gnarl --version prints it, three numbers and nothing else", .{text});
+        problem.message = try arena.print(".gnarl = \"{s}\" is not a release: write one as gnarl --version prints it, three numbers and nothing else", .{text});
         return error.Invalid;
     }
     if (counting.since(version.?) == null) {
-        problem.message = try std.fmt.allocPrint(arena, ".gnarl = \"{s}\" is before every release: the first is 0.1.0", .{text});
+        problem.message = try arena.print(".gnarl = \"{s}\" is before every release: the first is 0.1.0", .{text});
         return error.Invalid;
     }
     return version.?;
@@ -270,10 +270,10 @@ test "gnarl: a release, as --version prints it" {
     try std.testing.expectEqual(null, (try parse(std.testing.allocator, arena, ".{}", &diagnostics, &problem)).gnarl);
 
     for ([_][]const u8{ "0.6", "v0.6.0", "0.7.0-dev", "0.6.0+abc", "" }) |text| {
-        const source = try std.fmt.allocPrintSentinel(arena, ".{{ .gnarl = \"{s}\" }}", .{text}, 0);
+        const source = try arena.printSentinel(".{{ .gnarl = \"{s}\" }}", .{text}, 0);
         try std.testing.expectError(error.Invalid, parse(std.testing.allocator, arena, source, &diagnostics, &problem));
         try std.testing.expectEqualStrings(
-            try std.fmt.allocPrint(arena, ".gnarl = \"{s}\" is not a release: write one as gnarl --version prints it, three numbers and nothing else", .{text}),
+            try arena.print(".gnarl = \"{s}\" is not a release: write one as gnarl --version prints it, three numbers and nothing else", .{text}),
             problem.message,
         );
     }

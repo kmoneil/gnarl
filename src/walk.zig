@@ -38,7 +38,7 @@ pub fn collect(
     options: Options,
 ) !void {
     const stat = try base.statFile(io, arg, .{});
-    const root = try std.fs.path.resolveAlloc(arena, &.{arg});
+    const root = try std.Io.Dir.path.resolveAlloc(arena, &.{arg});
     if (excluded(root, excludes.paths)) return;
     if (stat.kind != .directory) {
         try files.append(arena, root);
@@ -65,7 +65,7 @@ const Collecting = struct {
     fn listed(c: Collecting, inside_paths: []const []const u8) !void {
         for (inside_paths) |inside| {
             if (!std.mem.endsWith(u8, inside, ".zig") or skipped(inside)) continue;
-            const path = try std.fs.path.resolveAlloc(c.arena, &.{ c.arg, inside });
+            const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, inside });
             if (c.excludes.under(c.root, path)) continue;
             // A tracked file deleted from the work tree is not there.
             const file = c.base.statFile(c.io, path, .{}) catch continue;
@@ -82,11 +82,11 @@ const Collecting = struct {
         defer walker.deinit();
         while (try walker.next(c.io)) |entry| switch (entry.kind) {
             .directory => if (!skipDir(entry.basename)) {
-                const path = try std.fs.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
+                const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
                 if (!c.excludes.under(c.root, path)) try walker.enter(c.io, entry);
             },
             .file => if (entry.basename[0] != '.' and std.mem.endsWith(u8, entry.basename, ".zig")) {
-                const path = try std.fs.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
+                const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
                 if (!c.excludes.under(c.root, path)) try c.files.append(c.arena, path);
             },
             else => {},
@@ -126,7 +126,7 @@ pub fn globbed(root: []const u8, path: []const u8, globs: []const []const u8) bo
     for (globs) |pattern| {
         if (glob.match(pattern, path)) return true;
         for (path[base..], base..) |c, i| {
-            if (i > base and std.fs.path.isSep(c) and glob.match(pattern, path[0..i])) return true;
+            if (i > base and std.Io.Dir.path.isSep(c) and glob.match(pattern, path[0..i])) return true;
         }
     }
     return false;
@@ -138,7 +138,7 @@ pub fn rootOf(roots: []const []const u8, path: []const u8) ?[]const u8 {
     var best: ?[]const u8 = null;
     for (roots) |root| {
         const holds = std.mem.eql(u8, root, ".") or std.mem.eql(u8, root, path) or
-            (path.len > root.len and std.mem.startsWith(u8, path, root) and std.fs.path.isSep(path[root.len]));
+            (path.len > root.len and std.mem.startsWith(u8, path, root) and std.Io.Dir.path.isSep(path[root.len]));
         if (holds and (best == null or root.len > best.?.len)) best = root;
     }
     return best;
@@ -196,7 +196,7 @@ pub fn skipped(path: []const u8) bool {
 pub fn excluded(path: []const u8, excludes: []const []const u8) bool {
     for (excludes) |exclude| {
         if (!std.mem.startsWith(u8, path, exclude)) continue;
-        if (path.len == exclude.len or std.fs.path.isSep(path[exclude.len])) return true;
+        if (path.len == exclude.len or std.Io.Dir.path.isSep(path[exclude.len])) return true;
     }
     return false;
 }
@@ -245,7 +245,7 @@ test "collect: .zig files under a directory, skipping build output and hidden fi
         "proj/.zig-cache/e.zig",
         "proj/.git/f.zig",
     }) |sub_path| {
-        if (std.fs.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "" });
     }
 
@@ -286,7 +286,7 @@ test "collect: one file reached several ways is listed once" {
 fn expectPaths(arena: Allocator, expected: []const []const u8, actual: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |want, got| {
-        try std.testing.expectEqualStrings(try std.fs.path.resolveAlloc(arena, &.{want}), got);
+        try std.testing.expectEqualStrings(try std.Io.Dir.path.resolveAlloc(arena, &.{want}), got);
     }
 }
 
@@ -323,7 +323,7 @@ test "collect: in a git work tree, what git ignores is left out; named outright,
         .{ "proj/.hidden/d.zig", "" },
         .{ "proj/zig-out/e.zig", "" },
     }) |file| {
-        if (std.fs.path.dirname(file[0])) |parent| try tmp.dir.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(file[0])) |parent| try tmp.dir.createDirPath(io, parent);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
     for ([_][]const []const u8{
@@ -381,13 +381,13 @@ test "collect: an excluded directory is not walked into, an excluded file not li
         "proj/gen/b.zig",
         "proj/gen/c.zig",
     }) |sub_path| {
-        if (std.fs.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "" });
     }
 
     const excludes = [_][]const u8{
-        try std.fs.path.resolveAlloc(arena, &.{"proj/_tmp"}),
-        try std.fs.path.resolveAlloc(arena, &.{"proj/gen/c.zig"}),
+        try std.Io.Dir.path.resolveAlloc(arena, &.{"proj/_tmp"}),
+        try std.Io.Dir.path.resolveAlloc(arena, &.{"proj/gen/c.zig"}),
     };
     var files: std.ArrayList([]const u8) = .empty;
     try collect(arena, io, tmp.dir, "proj", .{ .paths = &excludes }, &files, .{ .git = false });
@@ -414,7 +414,7 @@ test "collect: what a complexity.zon glob matches is left out under a directory 
         "proj/src/b.zig",
         "proj/src/b_gen.zig",
     }) |sub_path| {
-        if (std.fs.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "" });
     }
     const excludes: Excludes = .{ .globs = &.{ "proj/fixtures", "**/*_gen.zig" } };

@@ -495,13 +495,13 @@ fn runCheck(c: Context, rows: []const report.Row, held: ?Held, read: baseline.Re
 /// What in the baseline at `path` --update-baseline would change: entries
 /// to tighten, to drop as within their limits, and to drop as gone.
 fn sayBaselineNotes(c: Context, path: []const u8, r: baseline.Ratchet) !void {
-    if (r.improved > 0) try c.said.add(.{ .level = .note, .path = path, .text = try std.fmt.allocPrint(c.arena, "{d} baselined function{s} {s} under the baseline's numbers now; gnarl --update-baseline tightens it", .{
+    if (r.improved > 0) try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("{d} baselined function{s} {s} under the baseline's numbers now; gnarl --update-baseline tightens it", .{
         r.improved, plural(r.improved), if (r.improved == 1) "is" else "are",
     }) });
-    if (r.unneeded > 0) try c.said.add(.{ .level = .note, .path = path, .text = try std.fmt.allocPrint(c.arena, "{d} baselined function{s} {s} within {s} limits now; gnarl --update-baseline drops {s}", .{
+    if (r.unneeded > 0) try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("{d} baselined function{s} {s} within {s} limits now; gnarl --update-baseline drops {s}", .{
         r.unneeded, plural(r.unneeded), if (r.unneeded == 1) "is" else "are", if (r.unneeded == 1) "its" else "their", if (r.unneeded == 1) "it" else "them",
     }) });
-    if (r.gone > 0) try c.said.add(.{ .level = .note, .path = path, .text = try std.fmt.allocPrint(c.arena, "{d} baselined function{s} {s} gone (renamed, moved or deleted); gnarl --update-baseline drops {s}", .{
+    if (r.gone > 0) try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("{d} baselined function{s} {s} gone (renamed, moved or deleted); gnarl --update-baseline drops {s}", .{
         r.gone, plural(r.gone), if (r.gone == 1) "is" else "are", if (r.gone == 1) "it" else "them",
     }) });
 }
@@ -546,7 +546,7 @@ fn diffFile(c: Context, scratch: std.mem.Allocator, ref: []const u8, file: diff.
     if (file.status != .added) {
         const source = try diff.oldSource(scratch, c.io, ref, file) orelse
             return c.said.fail(file.path, "git could not show it as it was at {s}", .{ref});
-        before = try c.parse(try std.fmt.allocPrint(c.arena, "{s}:{s}", .{ ref, file.path }), source) orelse return;
+        before = try c.parse(try c.arena.print("{s}:{s}", .{ ref, file.path }), source) orelse return;
     }
     var after: ?Ast = null;
     defer if (after) |*t| t.deinit(c.gpa);
@@ -611,10 +611,10 @@ fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !vo
     var text: Io.Writer.Allocating = .init(c.arena);
     const n = baseline.write(c.arena, &text.writer, rows, kept) catch return error.OutOfMemory;
     c.cwd.writeFile(c.io, .{ .sub_path = path, .data = text.written() }) catch |err| return c.said.fail(path, "{t}", .{err});
-    const also = if (kept.len == 0) "" else try std.fmt.allocPrint(c.arena, ", and kept the {d} baselined in {s} outside the paths given", .{
+    const also = if (kept.len == 0) "" else try c.arena.print(", and kept the {d} baselined in {s} outside the paths given", .{
         kept.len, if (kept.len == 1) "a file" else "files",
     });
-    try c.said.add(.{ .level = .note, .path = path, .text = try std.fmt.allocPrint(c.arena, "wrote {d} function{s} over a critical threshold{s}", .{ n, plural(n), also }) });
+    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("wrote {d} function{s} over a critical threshold{s}", .{ n, plural(n), also }) });
     const b = old orelse return;
     try sayReplaced(c, path, try baseline.ratchet(c.arena, rows, c.settings.classes, b, read));
 }
@@ -628,7 +628,7 @@ fn replaced(c: Context, path: []const u8) !?baseline.Baseline {
         error.OutOfMemory => |e| return e,
         error.FileNotFound => return null,
         else => {
-            try c.said.add(.{ .level = .warning, .path = path, .text = try std.fmt.allocPrint(c.arena, "{t}, so " ++ lost, .{err}) });
+            try c.said.add(.{ .level = .warning, .path = path, .text = try c.arena.print("{t}, so " ++ lost, .{err}) });
             return null;
         },
     };
@@ -652,15 +652,15 @@ fn sayReplaced(c: Context, path: []const u8, r: baseline.Ratchet) !void {
         .{ "tightened", r.improved }, .{ "raised", l.raised }, .{ "added", l.added }, .{ "dropped", r.unneeded + r.gone },
     };
     var parts: std.ArrayList([]const u8) = .empty;
-    for (counts) |count| if (count[1] > 0) try parts.append(c.arena, try std.fmt.allocPrint(c.arena, "{s} {d}", count));
+    for (counts) |count| if (count[1] > 0) try parts.append(c.arena, try c.arena.print("{s} {d}", count));
     const changed = try andList(c.arena, parts.items);
-    const idle = if (r.idle == 0) "" else try std.fmt.allocPrint(c.arena, "{d} {s} changed only in numbers within {s} limits, which hold nothing back", .{
+    const idle = if (r.idle == 0) "" else try c.arena.print("{d} {s} changed only in numbers within {s} limits, which hold nothing back", .{
         r.idle, if (changed.len > 0) "more" else if (r.idle == 1) "function" else "functions", if (r.idle == 1) "its" else "their",
     });
     const what: []const u8 = if (changed.len > 0 and idle.len > 0)
-        try std.fmt.allocPrint(c.arena, "{s}; {s}", .{ changed, idle })
+        try c.arena.print("{s}; {s}", .{ changed, idle })
     else if (changed.len > 0) changed else if (idle.len > 0) idle else "no change";
-    try c.said.add(.{ .level = .note, .path = path, .text = try std.fmt.allocPrint(c.arena, "against the baseline it replaced: {s}", .{what}), .more = l.lines });
+    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("against the baseline it replaced: {s}", .{what}), .more = l.lines });
 }
 
 /// What --update-baseline let grow, from the `failures` of --check held to
@@ -698,13 +698,13 @@ fn grown(arena: std.mem.Allocator, line: *std.ArrayList(u8), f: baseline.Failure
 fn andList(arena: std.mem.Allocator, items: []const []const u8) ![]const u8 {
     if (items.len <= 1) return if (items.len == 0) "" else items[0];
     const head = try std.mem.join(arena, ", ", items[0 .. items.len - 1]);
-    return std.fmt.allocPrint(arena, "{s} and {s}", .{ head, items[items.len - 1] });
+    return arena.print("{s} and {s}", .{ head, items[items.len - 1] });
 }
 
 /// Each of `paths` cleaned, as `walk.collect` cleans the paths it lists.
 fn cleaned(arena: std.mem.Allocator, paths: []const []const u8) ![]const []const u8 {
     const out = try arena.alloc([]const u8, paths.len);
-    for (paths, out) |path, *clean| clean.* = try std.fs.path.resolveAlloc(arena, &.{path});
+    for (paths, out) |path, *clean| clean.* = try std.Io.Dir.path.resolveAlloc(arena, &.{path});
     return out;
 }
 
@@ -968,7 +968,7 @@ const Parsing = struct {
     fn option(p: *Parsing, arena: std.mem.Allocator, o: Option, value: []const u8) std.mem.Allocator.Error!?[]const u8 {
         if (value.len == 0) if (needs(o)) |message| return message;
         switch (o) {
-            .@"--exclude" => try p.excludes.append(arena, try std.fs.path.resolveAlloc(arena, &.{value})),
+            .@"--exclude" => try p.excludes.append(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{value})),
             .@"--top" => {
                 p.run.top = std.fmt.parseInt(usize, value, 10) catch 0;
                 if (p.run.top == 0) return try arena.print("--top takes how many functions to list, 1 or more, not '{s}'", .{value});
@@ -1162,7 +1162,7 @@ test "in a git work tree, what git ignores is not read; --no-ignore reads it" {
     defer std.testing.allocator.free(all.stdout);
     defer std.testing.allocator.free(all.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, all.term);
-    try std.testing.expect(std.mem.startsWith(u8, all.stderr, "gnarl: _tmp" ++ std.fs.path.sep_str ++ "b.zig:1:7: "));
+    try std.testing.expect(std.mem.startsWith(u8, all.stderr, "gnarl: _tmp" ++ std.Io.Dir.path.sep_str ++ "b.zig:1:7: "));
 }
 
 /// A function of `ifs` ifs, cyclomatic ifs + 1, named `name`.
@@ -1253,8 +1253,8 @@ test "--update-baseline, then --check holds to it: new or worse fails, debt kept
         try std.testing.expectEqualStrings(step.stderr, result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = step.exit }, result.term);
         if (step.exit == 0) try std.testing.expectEqualStrings("", result.stdout);
-        if (step.listed.len > 0) try std.testing.expect(std.mem.indexOf(u8, result.stdout, step.listed) != null);
-        if (step.unlisted.len > 0) try std.testing.expect(std.mem.indexOf(u8, result.stdout, step.unlisted) == null);
+        if (step.listed.len > 0) try std.testing.expect(std.mem.find(u8, result.stdout, step.listed) != null);
+        if (step.unlisted.len > 0) try std.testing.expect(std.mem.find(u8, result.stdout, step.unlisted) == null);
     }
 }
 
@@ -1272,7 +1272,7 @@ test "--check: a baselined function of a file gone from a path given is gone too
     const result = try runGnarl(tmp.dir, &.{ "--check", "--format", "json", "." });
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
-    try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\"gone\":2") != null);
+    try std.testing.expect(std.mem.find(u8, result.stdout, "\"gone\":2") != null);
 }
 
 test "--update-baseline keeps what the baseline holds of files outside the paths given" {
@@ -1446,7 +1446,7 @@ test "--diff: the functions a change touched, before and after, worse first" {
 }
 
 test "a reader that stops early ends the report quietly" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1573,10 +1573,10 @@ test "--check fails on a critical threshold, by the class complexity.zon gives t
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
         try std.testing.expectEqualStrings("gnarl: --check: 1 function over a critical threshold; gnarl --explain hot.zig:1 says why the worst scores what it does\n", result.stderr);
         // Only what fails is listed: hot.zig's, not normal.zig's warning.
-        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "      13!!  ") != null);
-        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "      13!   ") == null);
-        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\n1 over a limit but passing --check is not listed; --all lists every function.\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "Thresholds for hot code (warning, critical): cyclomatic 8, 12;") != null);
+        try std.testing.expect(std.mem.find(u8, result.stdout, "      13!!  ") != null);
+        try std.testing.expect(std.mem.find(u8, result.stdout, "      13!   ") == null);
+        try std.testing.expect(std.mem.find(u8, result.stdout, "\n1 over a limit but passing --check is not listed; --all lists every function.\n") != null);
+        try std.testing.expect(std.mem.find(u8, result.stdout, "Thresholds for hot code (warning, critical): cyclomatic 8, 12;") != null);
     }
     // Without --check the same report exits 0.
     {
@@ -1593,7 +1593,7 @@ test "--check fails on a critical threshold, by the class complexity.zon gives t
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\"within_limits\":1") != null);
+        try std.testing.expect(std.mem.find(u8, result.stdout, "\"within_limits\":1") != null);
     }
     // So is a function only a test calls. Made `pub`, another file may
     // call it, and it is hot code again.
@@ -1604,7 +1604,7 @@ test "--check fails on a critical threshold, by the class complexity.zon gives t
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\"within_limits\":2") != null);
+        try std.testing.expect(std.mem.find(u8, result.stdout, "\"within_limits\":2") != null);
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "hot.zig", .data = "pub " ++ thirteen ++ called });
     {
@@ -1621,7 +1621,7 @@ test "--check fails on a critical threshold, by the class complexity.zon gives t
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "1 function in 1 file") != null);
+        try std.testing.expect(std.mem.find(u8, result.stdout, "1 function in 1 file") != null);
     }
     {
         const result = try runGnarl(tmp.dir, &.{ "--check", "hot.zig" });
@@ -1641,7 +1641,7 @@ test "a .normal list: --check fails a file no glob classes, naming it, and the r
     try tmp.dir.writeFile(io, .{ .sub_path = "src/cli/args.zig", .data = "fn args() void {}\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "src/fresh.zig", .data = "fn fresh() void {}\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "fn build() void {}\n" });
-    const sep = std.fs.path.sep_str;
+    const sep = std.Io.Dir.path.sep_str;
     const fresh = "src" ++ sep ++ "fresh.zig";
 
     // No .normal list: a file no glob matches is normal, and nothing is
@@ -1752,10 +1752,10 @@ test "--explain: by path:line or by name; a name that fits none or several is an
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-        try std.testing.expect(std.mem.startsWith(u8, result.stdout, "sub" ++ std.fs.path.sep_str ++ "b.zig:2  S.f  (normal code)\n"));
+        try std.testing.expect(std.mem.startsWith(u8, result.stdout, "sub" ++ std.Io.Dir.path.sep_str ++ "b.zig:2  S.f  (normal code)\n"));
     }
     // The whole name wins over S.f, and says S.f was there.
-    try expectRun(tmp.dir, &.{ "--explain", "f", "." }, 0, one, "gnarl: f: note: explained the function of exactly that name; 1 more ends with it:\n  sub" ++ std.fs.path.sep_str ++ "b.zig:2  S.f\n");
+    try expectRun(tmp.dir, &.{ "--explain", "f", "." }, 0, one, "gnarl: f: note: explained the function of exactly that name; 1 more ends with it:\n  sub" ++ std.Io.Dir.path.sep_str ++ "b.zig:2  S.f\n");
     try expectRun(tmp.dir, &.{ "--explain", "nope", "." }, 2, "", "gnarl: nope: no function by that name in the files read\n");
     try expectRun(tmp.dir, &.{ "--explain", "a.zig:9" }, 2, "", "gnarl: a.zig:9: no function at or around that line\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "c.zig", .data = "fn f() void {}\n" });
@@ -1997,7 +1997,7 @@ test "parseArgs: paths and excludes, in any order" {
     try std.testing.expectEqualStrings("build.zig", run.paths[1]);
     try std.testing.expectEqual(2, run.excludes.len);
     try std.testing.expectEqualStrings("_tmp", run.excludes[0]);
-    try std.testing.expectEqualStrings(try std.fs.path.resolveAlloc(arena, &.{"src/vendor"}), run.excludes[1]);
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.resolveAlloc(arena, &.{"src/vendor"}), run.excludes[1]);
     try std.testing.expectEqual(.text, run.format);
     try std.testing.expectEqual(null, run.config);
     try std.testing.expect(!run.check);
@@ -2059,7 +2059,7 @@ test "gnarl skill prints the short guide, a topic, or the whole; --install write
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-    try std.testing.expectEqualStrings("agents" ++ std.fs.path.sep_str ++ "gnarl" ++ std.fs.path.sep_str ++ "SKILL.md\n", result.stdout);
+    try std.testing.expectEqualStrings("agents" ++ std.Io.Dir.path.sep_str ++ "gnarl" ++ std.Io.Dir.path.sep_str ++ "SKILL.md\n", result.stdout);
     const written = try tmp.dir.readFileAlloc(io, "agents/gnarl/SKILL.md", gpa, .limited(1 << 20));
     defer gpa.free(written);
     try std.testing.expectEqualStrings(skill.stub, written);
@@ -2098,8 +2098,8 @@ fn linesWithout(arena: std.mem.Allocator, text: []const u8, needle: []const u8) 
     return out.items;
 }
 
-fn flags(arena: std.mem.Allocator, text: []const u8) !std.StringArrayHashMapUnmanaged(void) {
-    var out: std.StringArrayHashMapUnmanaged(void) = .empty;
+fn flags(arena: std.mem.Allocator, text: []const u8) !std.array_hash_map.String(void) {
+    var out: std.array_hash_map.String(void) = .empty;
     var i: usize = 0;
     while (std.mem.findPos(u8, text, i, "--")) |at| {
         i = at + 2;

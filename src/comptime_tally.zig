@@ -81,7 +81,7 @@ fn signature(arena: Allocator, tree: *const Ast, proto: Ast.full.FnProto, items:
         if (tree.tokenTag(ellipsis) != .keyword_anytype) continue;
         generic = true;
         try items.append(arena, .{ .token = ellipsis, .construct = try std.mem.concat(arena, u8, &.{ "anytype ", name }) });
-        try unknown.append(arena, try std.fmt.allocPrint(arena, "what `{s}` must provide", .{name}));
+        try unknown.append(arena, try arena.print("what `{s}` must provide", .{name}));
     }
     return generic;
 }

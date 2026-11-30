@@ -5,7 +5,7 @@ dependencies. `zig build` leaves the binary in `zig-out/bin/`.
 
 ```sh
 zig build test              # everything below, in one command
-zig build lint              # zigvet over gnarl's own source
+zig build lint              # zigvet and zigdep over gnarl's own source
 zig build fmt               # format the source as zig fmt does
 zig build test -Dupdate     # rewrite the golden tables after a deliberate rule change
 ```
@@ -14,6 +14,12 @@ zig build test -Dupdate     # rewrite the golden tables after a deliberate rule 
 formatting, and holds gnarl to its own complexity baseline. Pull requests
 to `main` need it green on Linux, macOS and Windows, in Debug, ReleaseSafe
 and ReleaseFast, and `zig build lint` clean.
+
+`zig build lint` needs `zigvet` and `zigdep` on the PATH
+(`brew install kmoneil/tap/zigvet kmoneil/tap/zigdep`). zigdep reports
+each use of a name the Zig building gnarl has deprecated, with what to
+write instead; `zigdep --fix build.zig src` rewrites the ones that keep
+their meaning.
 
 ## gnarl is held to itself
 

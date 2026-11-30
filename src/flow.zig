@@ -62,15 +62,15 @@ const Scan = struct {
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,
     /// Each name the function declares, by its text: where, and its type.
-    decls: std.StringArrayHashMapUnmanaged(Decl) = .empty,
+    decls: std.array_hash_map.String(Decl) = .empty,
     /// The names declared in the lines: they are the lines' own.
-    inside: std.StringArrayHashMapUnmanaged(Ast.TokenIndex) = .empty,
+    inside: std.array_hash_map.String(Ast.TokenIndex) = .empty,
     /// Each token that only receives a value: the target of a plain `=`.
     written_only: std.AutoHashMapUnmanaged(Ast.TokenIndex, void) = .empty,
     /// The names assigned in the lines.
-    assigned: std.StringArrayHashMapUnmanaged(void) = .empty,
-    read_in: std.StringArrayHashMapUnmanaged(void) = .empty,
-    read_after: std.StringArrayHashMapUnmanaged(void) = .empty,
+    assigned: std.array_hash_map.String(void) = .empty,
+    read_in: std.array_hash_map.String(void) = .empty,
+    read_after: std.array_hash_map.String(void) = .empty,
     nested: []const [2]Ast.TokenIndex = &.{},
 
     fn in(s: *const Scan, t: Ast.TokenIndex) bool {
