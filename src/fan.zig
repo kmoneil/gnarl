@@ -51,15 +51,15 @@ pub const File = struct {
 /// What `tree`, read from `path`, imports. Allocated with `arena`, so it
 /// outlives `tree`.
 pub fn of(arena: Allocator, path: []const u8, tree: *const Ast) Allocator.Error!File {
-    var files: std.StringArrayHashMapUnmanaged(void) = .empty;
-    var modules: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var files: std.array_hash_map.String(void) = .empty;
+    var modules: std.array_hash_map.String(void) = .empty;
     var stack: std.ArrayList(Node.Index) = .empty;
     try children.append(arena, tree, .root, &stack);
     while (stack.pop()) |node| {
         try children.append(arena, tree, node, &stack);
         const target = try importOf(arena, tree, node) orelse continue;
         if (isFile(target)) {
-            try files.put(arena, try std.fs.path.resolveAlloc(arena, &.{ std.fs.path.dirname(path) orelse ".", target }), {});
+            try files.put(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{ std.Io.Dir.path.dirname(path) orelse ".", target }), {});
         } else try modules.put(arena, target, {});
     }
     return .{ .path = path, .imports = try sorted(arena, files.keys()), .modules = try sorted(arena, modules.keys()) };
@@ -291,7 +291,7 @@ test "of: files relative to the importer, each once; modules apart" {
         \\}
     );
     const f = try of(arena, "src/a.zig", &tree);
-    const sep = std.fs.path.sep_str;
+    const sep = std.Io.Dir.path.sep_str;
     try std.testing.expectEqual(3, f.imports.len);
     try std.testing.expectEqualStrings("lib" ++ sep ++ "up.zig", f.imports[0]);
     try std.testing.expectEqualStrings("src" ++ sep ++ "data.zon", f.imports[1]);

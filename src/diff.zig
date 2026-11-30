@@ -165,7 +165,7 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
         try said.fail("--diff", "the current directory is not in a git work tree", .{});
         return null;
     }
-    const commit = (try git(arena, io, &.{ "git", "rev-parse", "--verify", "--quiet", try std.fmt.allocPrint(arena, "{s}^{{commit}}", .{ref}) })).?;
+    const commit = (try git(arena, io, &.{ "git", "rev-parse", "--verify", "--quiet", try arena.print("{s}^{{commit}}", .{ref}) })).?;
     if (!commit.ok) {
         try said.fail(ref, "not a commit git knows here", .{});
         return null;
@@ -209,7 +209,7 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
 fn dropGlobbed(arena: Allocator, files: *std.ArrayList(File), paths: []const []const u8, globs: []const []const u8) Allocator.Error!void {
     if (globs.len == 0) return;
     const roots = try arena.alloc([]const u8, paths.len);
-    for (paths, roots) |path, *root| root.* = try std.fs.path.resolveAlloc(arena, &.{path});
+    for (paths, roots) |path, *root| root.* = try std.Io.Dir.path.resolveAlloc(arena, &.{path});
     var kept: usize = 0;
     for (files.items) |file| {
         if (walk.globbed(walk.rootOf(roots, file.path) orelse ".", file.path, globs)) continue;
@@ -225,8 +225,8 @@ test "dropGlobbed: what a glob covers below the path named, not the path named" 
     const arena = arena_state.allocator();
     // Cleaned, as changedFiles cleans what git lists: `\` on Windows.
     const all = [_]File{
-        .{ .path = try std.fs.path.resolveAlloc(arena, &.{"src/a.zig"}), .git_path = "src/a.zig", .status = .modified },
-        .{ .path = try std.fs.path.resolveAlloc(arena, &.{"test/golden/f.zig"}), .git_path = "test/golden/f.zig", .status = .modified },
+        .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{"src/a.zig"}), .git_path = "src/a.zig", .status = .modified },
+        .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{"test/golden/f.zig"}), .git_path = "test/golden/f.zig", .status = .modified },
     };
     var files: std.ArrayList(File) = .empty;
     try files.appendSlice(arena, &all);
@@ -242,7 +242,7 @@ test "dropGlobbed: what a glob covers below the path named, not the path named" 
 
 fn keep(arena: Allocator, files: *std.ArrayList(File), git_path: []const u8, excludes: []const []const u8, status: @FieldType(File, "status")) Allocator.Error!void {
     if (!std.mem.endsWith(u8, git_path, ".zig") or walk.skipped(git_path)) return;
-    const path = try std.fs.path.resolveAlloc(arena, &.{git_path});
+    const path = try std.Io.Dir.path.resolveAlloc(arena, &.{git_path});
     if (walk.excluded(path, excludes)) return;
     try files.append(arena, .{ .path = path, .git_path = git_path, .status = status });
 }
@@ -253,7 +253,7 @@ fn byPath(_: void, a: File, b: File) bool {
 
 /// The file at `ref`, as git has it, ready to parse.
 pub fn oldSource(arena: Allocator, io: Io, ref: []const u8, file: File) Allocator.Error!?[:0]const u8 {
-    const shown = try git(arena, io, &.{ "git", "show", try std.fmt.allocPrint(arena, "{s}:./{s}", .{ ref, file.git_path }) }) orelse return null;
+    const shown = try git(arena, io, &.{ "git", "show", try arena.print("{s}:./{s}", .{ ref, file.git_path }) }) orelse return null;
     if (!shown.ok) return null;
     return try arena.dupeSentinel(u8, shown.stdout, 0);
 }
@@ -391,7 +391,7 @@ fn pairByText(arena: Allocator, all: []Touched, owns: []const u64, gone: []bool)
 }
 
 fn textKey(arena: Allocator, name: []const u8, own: u64) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}\x00{x}", .{ name, own });
+    return arena.print("{s}\x00{x}", .{ name, own });
 }
 
 /// Which function of those a name is looked up among has it: one, or
@@ -756,7 +756,7 @@ fn writeOverFrom(w: *Writer, kind: formats.Delimited, t: Touched) Writer.Error!v
     try formats.field(w, kind, false, over.buffered());
     if (t.from) |f| {
         var place: [1024]u8 = undefined;
-        try formats.field(w, kind, false, std.fmt.bufPrint(&place, "{s}:{d}", .{ f.path, f.line }) catch f.path);
+        try formats.field(w, kind, false, std.mem.print(&place, "{s}:{d}", .{ f.path, f.line }) catch f.path);
     } else try formats.field(w, kind, false, "");
     try formats.field(w, kind, false, if (t.dispatch) "true" else "false");
 }
@@ -918,8 +918,8 @@ test "write: a flat dispatch's cyclomatic is marked dispatch, not ! or !!" {
     const context: Context = .{ .version = "0.0.0", .ref = "main", .files = 1, .classes = .defaults };
     var text: Writer.Allocating = .init(arena);
     try write(&text.writer, .text, &touched, context);
-    try std.testing.expect(std.mem.indexOf(u8, text.written(), "\nworse   13 -> 14 dispatch  1 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text.written(), "\nNone of them is over a critical limit now.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text.written(), "\nworse   13 -> 14 dispatch  1 ") != null);
+    try std.testing.expect(std.mem.find(u8, text.written(), "\nNone of them is over a critical limit now.\n") != null);
     var csv: Writer.Allocating = .init(arena);
     try write(&csv.writer, .csv, &touched, context);
     try std.testing.expect(std.mem.endsWith(u8, csv.written(), ",,,true\n"));
@@ -953,7 +953,7 @@ test "write: the table, and the summary saying when nothing got worse" {
 
     var better: Writer.Allocating = .init(arena);
     try write(&better.writer, .text, touched[1..], context);
-    try std.testing.expect(std.mem.indexOf(u8, better.written(), "\nNothing got worse.\n") != null);
+    try std.testing.expect(std.mem.find(u8, better.written(), "\nNothing got worse.\n") != null);
 
     // Simpler at the price of a parameter: mixed, and said so.
     var traded = after;
@@ -962,9 +962,9 @@ test "write: the table, and the summary saying when nothing got worse" {
     const mixed = [_]Touched{.{ .path = "a.zig", .line = 3, .name = "trades", .kind = .@"fn", .class = .normal, .change = .mixed, .before = before, .after = traded, .trips = &.{} }};
     var some: Writer.Allocating = .init(arena);
     try write(&some.writer, .text, &mixed, context);
-    try std.testing.expect(std.mem.indexOf(u8, some.written(), "\nmixed   12 -> 4 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, some.written(), ": 0 worse, 1 mixed, ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, some.written(), "\nNothing got only worse; of the mixed, some numbers up and some down, gnarl --explain a.zig:3 says why trades, the worst, scores what it does now.\n") != null);
+    try std.testing.expect(std.mem.find(u8, some.written(), "\nmixed   12 -> 4 ") != null);
+    try std.testing.expect(std.mem.find(u8, some.written(), ": 0 worse, 1 mixed, ") != null);
+    try std.testing.expect(std.mem.find(u8, some.written(), "\nNothing got only worse; of the mixed, some numbers up and some down, gnarl --explain a.zig:3 says why trades, the worst, scores what it does now.\n") != null);
 
     var none: Writer.Allocating = .init(arena);
     try write(&none.writer, .md, &.{}, context);

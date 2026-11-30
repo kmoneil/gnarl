@@ -104,11 +104,11 @@ fn collect(arena: Allocator, tree: *const Ast) Allocator.Error![]Span {
     // Spans are nested or apart, as the nodes they are made of are.
     var open: std.ArrayList(u32) = .empty;
     for (spans.items, 0..) |*s, i| {
-        while (open.getLastOrNull()) |top| {
+        while (open.last()) |top| {
             if (spans.items[top].last >= s.first) break;
             _ = open.pop();
         }
-        s.parent = open.getLastOrNull();
+        s.parent = open.last();
         try open.append(arena, @intCast(i));
     }
     return spans.items;
@@ -176,8 +176,8 @@ const Sweep = struct {
 /// Every token that names what is being declared rather than uses
 /// something: the name of a function, a parameter, a `const` or `var` or a
 /// field, and a field's name in a struct literal.
-fn declaredNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.DynamicBitSetUnmanaged {
-    var names: std.DynamicBitSetUnmanaged = try .initEmpty(arena, tree.tokens.len);
+fn declaredNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.bit_set.Dynamic {
+    var names: std.bit_set.Dynamic = try .initEmpty(arena, tree.tokens.len);
     var stack: std.ArrayList(Node.Index) = .empty;
     try stack.append(arena, .root);
     while (stack.pop()) |node| {
@@ -187,7 +187,7 @@ fn declaredNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.Dynamic
     return names;
 }
 
-fn markNames(tree: *const Ast, node: Node.Index, names: *std.DynamicBitSetUnmanaged) void {
+fn markNames(tree: *const Ast, node: Node.Index, names: *std.bit_set.Dynamic) void {
     var one: [1]Node.Index = undefined;
     var two: [2]Node.Index = undefined;
     if (tree.fullFnProto(&one, node)) |proto| {
@@ -206,7 +206,7 @@ fn markNames(tree: *const Ast, node: Node.Index, names: *std.DynamicBitSetUnmana
 
 /// Sets each declaration's uses outside itself: each identifier with its
 /// name but those `names` holds.
-fn findUses(arena: Allocator, tree: *const Ast, spans: []Span, names: std.DynamicBitSetUnmanaged) Allocator.Error!void {
+fn findUses(arena: Allocator, tree: *const Ast, spans: []Span, names: std.bit_set.Dynamic) Allocator.Error!void {
     var by_name: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
     for (spans, 0..) |s, i| {
         if (s.is_test) continue;

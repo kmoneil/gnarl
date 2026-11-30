@@ -59,7 +59,21 @@ jobs:
           grep ' zigvet-linux-amd64$' SHA256SUMS | sha256sum -c -
           mv zigvet-linux-amd64 zigvet && chmod +x zigvet
           echo "$dir" >> "$GITHUB_PATH"
-      - name: zigvet over gnarl's source
+      # zigdep, a released binary held to the digest pinned here, as ci.yml
+      # installs it.
+      - name: install zigdep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIGDEP: v0.1.0
+          ZIGDEP_SHA256: dcfc170250561a58f78ea154f42dc0573c1c3e1ba9a9fc55f3a09bcf8fecbbae
+        run: |
+          dir="$RUNNER_TEMP/zigdep"
+          gh release download "$ZIGDEP" --repo kmoneil/zigdep --pattern zigdep-linux-amd64 --dir "$dir"
+          cd "$dir"
+          echo "$ZIGDEP_SHA256  zigdep-linux-amd64" | sha256sum -c -
+          mv zigdep-linux-amd64 zigdep && chmod +x zigdep
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: zigvet and zigdep over gnarl's source
         run: zig build lint
       # The tests, the golden tables, the docs held to the binary, the
       # formatting, and gnarl held to its own baseline, in every mode.

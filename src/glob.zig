@@ -7,7 +7,7 @@
 //! be the platform's (`\` on Windows).
 
 const std = @import("std");
-const isSep = std.fs.path.isSep;
+const isSep = std.Io.Dir.path.isSep;
 
 /// Whether `pattern` matches all of `path`.
 pub fn match(pattern: []const u8, path: []const u8) bool {
@@ -75,7 +75,7 @@ test "** crosses segments, and **/ may match none" {
 }
 
 test "the platform's separator in a path matches /" {
-    const path = "src" ++ std.fs.path.sep_str ++ "a.zig";
+    const path = "src" ++ std.Io.Dir.path.sep_str ++ "a.zig";
     try std.testing.expect(match("src/a.zig", path));
     try std.testing.expect(match("src/*.zig", path));
     try std.testing.expect(match("**/a.zig", path));

@@ -146,7 +146,7 @@ pub fn keys(arena: Allocator, rows: []const Row) Allocator.Error![]const []const
         const plain = try std.mem.concat(arena, u8, &.{ try slashed(arena, row.path), "\t", row.name });
         const count = try seen.getOrPut(arena, plain);
         count.value_ptr.* = if (count.found_existing) count.value_ptr.* + 1 else 1;
-        out[i] = if (count.value_ptr.* == 1) plain else try std.fmt.allocPrint(arena, "{s}#{d}", .{ plain, count.value_ptr.* });
+        out[i] = if (count.value_ptr.* == 1) plain else try arena.print("{s}#{d}", .{ plain, count.value_ptr.* });
     }
     return out;
 }
@@ -162,8 +162,8 @@ fn byPlace(rows: []const Row, a: usize, b: usize) bool {
 /// `path` with `/` for the platform's separator, so a baseline written on
 /// one platform holds on another.
 fn slashed(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    if (std.fs.path.sep == '/') return path;
-    return std.mem.replaceOwned(u8, arena, path, &.{std.fs.path.sep}, "/");
+    if (std.Io.Dir.path.sep == '/') return path;
+    return std.mem.replaceOwned(u8, arena, path, &.{std.Io.Dir.path.sep}, "/");
 }
 
 /// Writes the baseline of `rows`, ranked against `classes`: each function
@@ -342,7 +342,7 @@ fn underAny(roots: []const []const u8, path: []const u8) bool {
     for (roots) |root| {
         if (std.mem.eql(u8, root, ".")) {
             const climbs = std.mem.eql(u8, path, "..") or std.mem.startsWith(u8, path, "../");
-            if (!climbs and !std.fs.path.isAbsolute(path)) return true;
+            if (!climbs and !std.Io.Dir.path.isAbsolute(path)) return true;
         } else if (std.mem.startsWith(u8, path, root)) {
             // A root that ends in `/` is a file system's root.
             if (path.len == root.len or root[root.len - 1] == '/' or path[root.len] == '/') return true;

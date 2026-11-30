@@ -66,13 +66,21 @@ pub fn build(b: *std.Build) void {
     b.step("fmt", "Format the source as zig fmt does").dependOn(&b.addFmt(.{ .paths = fmt_paths }).step);
     test_step.dependOn(&b.addFmt(.{ .paths = fmt_paths, .check = true }).step);
 
-    // `zig build lint`: zigvet over gnarl's own source, as CI runs it. zigvet
-    // is a binary of its own (github.com/kmoneil/zigvet), so `zig build test`
-    // does not need it.
-    const lint = b.addSystemCommand(&.{ "zigvet", "src", "build.zig" });
-    lint.setCwd(b.path("."));
-    lint.has_side_effects = true;
-    b.step("lint", "Run zigvet over gnarl's own source").dependOn(&lint.step);
+    // `zig build lint`: zigvet and zigdep over gnarl's own source, as CI runs
+    // them. zigvet reports code that compiles but is wrong; zigdep, a use of
+    // a name the Zig building gnarl has deprecated or removed, read from the
+    // std of the zig running the build. Both are binaries of their own
+    // (github.com/kmoneil/zigvet, github.com/kmoneil/zigdep), so
+    // `zig build test` does not need them.
+    const lint = b.step("lint", "Run zigvet and zigdep over gnarl's own source");
+    const zigvet = b.addSystemCommand(&.{ "zigvet", "src", "build.zig" });
+    zigvet.setCwd(b.path("."));
+    zigvet.has_side_effects = true;
+    lint.dependOn(&zigvet.step);
+    const zigdep = b.addSystemCommand(&.{ "zigdep", "build.zig", "src", "--zig-exe", b.graph.zig_exe });
+    zigdep.setCwd(b.path("."));
+    zigdep.has_side_effects = true;
+    lint.dependOn(&zigdep.step);
 
     // `zig build release`: every binary a release carries, into
     // zig-out/release/. CI builds it on every change, so a tag never finds
@@ -87,7 +95,7 @@ pub fn build(b: *std.Build) void {
 fn releaseBinary(b: *std.Build, query: std.Target.Query, name: []const u8, options: *std.Build.Step.Options) *std.Build.Step {
     const exe = b.addExecutable(.{
         .name = "gnarl",
-        .root_module = gnarlModule(b, b.resolveTargetQuery(query), .ReleaseSafe, options),
+        .root_module = gnarlModule(b, b.resolveTargetQuery(query), .safe, options),
     });
     exe.root_module.strip = true;
     const install = b.addInstallArtifact(exe, .{
