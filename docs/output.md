@@ -154,6 +154,11 @@ the columns `path`, `line`, `end_line`, `column`, `name`, `kind`,
     - `chain`: the constructs that reach it, outermost first:
       - `line`, `column`, `construct`: as for a branch.
       - `level`: the level it opens, from 1.
+    - `decided`: each decision made at compile time, which opens no
+      level where one made at run time would, in source order:
+      - `line`, `column`, `construct`: as for a branch: `if`, `else if`,
+        `switch`, `orelse`, `catch`.
+      - `why`: why it opens none.
   - `lines`: how the lines from the signature to the closing brace
     divide, each in one kind:
     - `value`: the logical lines, the ones that hold code.
@@ -317,7 +322,8 @@ saying so as the text does. Each metric has a `total` row but
 (value 1), `returns a type` when it does, and each `unknown` (value 0,
 said in `why`); cyclomatic's other rows (`base`, 1, and the branches)
 add up to it, as cognitive's (the costs) do, their `why` saying how much
-of each is for its depth; nesting's deepest `level` is it, lines has a
+of each is for its depth; nesting's deepest `level` is it (a decision
+made at compile time is a row of 0, `why` saying so), lines has a
 row for `span` and each kind, and params a `weighted` row and a row per
 parameter (`name: type`, with its weight). Each region has a row per
 metric under `region`, `at` its lines (`12-30`) and `why` its first

@@ -79,7 +79,9 @@ Nesting depth is how many levels deep the code goes. An `if`, `while`,
 a container declared in the function, and a `catch` or `orelse` whose
 handler is a block with something in it. An `else if` stays on its
 `if`'s level, and a block that is a branch's body is that branch's
-level.
+level. As in cognitive complexity, an `if` or `switch` decided at
+compile time opens none, nor does a compile-time assertion; a loop
+does, `inline` or not.
 
 | Code | cyclomatic | nesting |
 | --- | ---: | ---: |
@@ -97,6 +99,7 @@ level.
 | `fn f(x: E) void { switch (x) { .a => {}, .b, .c => {}, else => {} } }` | 3 | 1 |
 | `fn f(x: E) void { switch (x) { .a => {}, inline else => {} } }` | 3 | 1 |
 | `fn f(c: bool) u8 { return blk: { if (c) break :blk 1; break :blk 2; }; }` | 2 | 2 |
+| `fn f(comptime T: type, x: u8) void { switch (T) { u8 => if (x > 0) a(), else => {} } }` | 2 | 1 |
 | `fn f() void { const S = struct { fn g(d: bool) void { if (d) {} } }; _ = S; }` | 1 | 1 |
 | `fn F(comptime T: type) type { return struct { const n = if (@sizeOf(T) > 8) 2 else 1; x: T }; }` | 1 | 0 |
 
@@ -107,8 +110,8 @@ generic type such as `F` does, is the type it makes, not code it runs:
 like a container at the top of a file, it is in no function's numbers.
 It opens no level, nothing in it counts, and its methods are measured on
 their own. What the function does before it returns, such as checking
-its parameters, runs only at compile time: no decision there is a path,
-and in cognitive complexity none opens a level.
+its parameters, runs only at compile time: no decision there is a path
+or opens a level.
 
 Logical lines are the lines from the signature to the closing brace that
 hold code: not a blank line, a comment-only line, or a line of nothing

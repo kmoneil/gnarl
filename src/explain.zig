@@ -37,6 +37,8 @@ pub const Branch = struct { line: u32, column: u32, construct: []const u8, adds:
 /// `depth` is how much of `adds` is for the levels the construct sits in.
 pub const Cost = struct { line: u32, column: u32, construct: []const u8, adds: u32, depth: u32, why: []const u8 };
 pub const Level = struct { line: u32, column: u32, construct: []const u8, level: u32 };
+/// A decision made at compile time, which opens no level.
+pub const Decided = struct { line: u32, column: u32, construct: []const u8, why: []const u8 };
 
 pub const Explanation = struct {
     path: []const u8,
@@ -57,7 +59,7 @@ pub const Explanation = struct {
     test_code: ?TestCode = null,
     cyclomatic: struct { value: u32, branches: []const Branch },
     cognitive: struct { value: u32, costs: []const Cost },
-    nesting: struct { value: u32, chain: []const Level },
+    nesting: struct { value: u32, chain: []const Level, decided: []const Decided },
     lines: struct { value: u32, span: u32, blank: u32, comment: u32, closer: u32, nested: u32, returned: u32 },
     params: struct { value: u32, weighted: u32, each: []const params.Param },
     /// What runs at compile time, as far as the source shows, and what it
@@ -217,11 +219,17 @@ fn build(
     }
 
     var raw_chain: std.ArrayList(nesting.Level) = .empty;
-    const depth = try nesting.explain(scratch, tree, function.node, &raw_chain);
+    var raw_decided: std.ArrayList(nesting.Decision) = .empty;
+    const depth = try nesting.explain(scratch, tree, function.node, &raw_chain, &raw_decided);
     const chain = try arena.alloc(Level, raw_chain.items.len);
     for (raw_chain.items, chain) |l, *out| {
         const loc = index.ofToken(tree, l.token);
         out.* = .{ .line = loc.line, .column = loc.column, .construct = try arena.dupe(u8, l.construct), .level = l.level };
+    }
+    const decided = try arena.alloc(Decided, raw_decided.items.len);
+    for (raw_decided.items, decided) |d, *out| {
+        const loc = index.ofToken(tree, d.token);
+        out.* = .{ .line = loc.line, .column = loc.column, .construct = try arena.dupe(u8, d.construct), .why = nesting.decided_why };
     }
 
     const breakdown = try lines.explain(scratch, tree, function.node);
@@ -245,7 +253,7 @@ fn build(
         .test_code = try testCodeOf(arena, tree, index, function, reason),
         .cyclomatic = .{ .value = cc, .branches = branches },
         .cognitive = .{ .value = cog, .costs = costs },
-        .nesting = .{ .value = depth, .chain = chain },
+        .nesting = .{ .value = depth, .chain = chain, .decided = decided },
         .lines = .{
             .value = breakdown.counted,
             .span = breakdown.span,
@@ -643,6 +651,14 @@ fn writeXml(w: *Writer, explanations: []const Explanation, c: Context) Writer.Er
             try formats.attrInt(w, "level", l.level);
             try w.writeAll("/>\n");
         }
+        for (e.nesting.decided) |d| {
+            try w.writeAll("        <decided");
+            try formats.attrInt(w, "line", d.line);
+            try formats.attrInt(w, "column", d.column);
+            try formats.attr(w, "construct", d.construct);
+            try formats.attr(w, "why", d.why);
+            try w.writeAll("/>\n");
+        }
         try w.writeAll("      </nesting>\n      <lines");
         inline for (.{ "value", "span", "blank", "comment", "closer", "nested", "returned" }) |field| try formats.attrInt(w, field, @field(e.lines, field));
         try w.print("/>\n      <params value=\"{d}\" weighted=\"{d}\">\n", .{ e.params.value, e.params.weighted });
@@ -717,8 +733,7 @@ fn writeDelimited(w: *Writer, kind: formats.Delimited, explanations: []const Exp
             writeReason(&why, c) catch {};
             try row.putAt("cognitive", c.construct, c.line, c.column, c.adds, why.buffered());
         }
-        try row.put("nesting", "total", "", e.nesting.value, "");
-        for (e.nesting.chain) |l| try row.putAt("nesting", l.construct, l.line, l.column, l.level, "");
+        try putNesting(row, e);
         try row.put("lines", "total", "", e.lines.value, "");
         inline for (.{ "span", "blank", "comment", "closer", "nested", "returned" }) |field| try row.put("lines", field, "", @field(e.lines, field), "");
         try row.put("params", "total", "", e.params.value, "");
@@ -731,6 +746,14 @@ fn writeDelimited(w: *Writer, kind: formats.Delimited, explanations: []const Exp
         try putTally(row, e);
         try putRegions(row, e);
     }
+}
+
+/// Nesting's rows: its total, each level of the deepest chain at its
+/// level, and each decision made at compile time, 0, `why` saying so.
+fn putNesting(row: Item, e: Explanation) Writer.Error!void {
+    try row.put("nesting", "total", "", e.nesting.value, "");
+    for (e.nesting.chain) |l| try row.putAt("nesting", l.construct, l.line, l.column, l.level, "");
+    for (e.nesting.decided) |d| try row.putAt("nesting", d.construct, d.line, d.column, 0, d.why);
 }
 
 /// A region's rows, a metric each, `at` its lines and `why` its first
@@ -1140,7 +1163,7 @@ fn writeText(w: *Writer, e: Explanation) Writer.Error!void {
         try ws.writeRow(w, b.line, b.column, b.construct);
         try w.print("+{d}\n", .{b.adds});
     };
-    try writeNotCounted(w, e.cyclomatic.branches, .text);
+    try writeNotCounted(w, e.cyclomatic.branches, .text, "adds nothing");
 
     try writeCognitiveText(w, e, ws);
 
@@ -1151,6 +1174,7 @@ fn writeText(w: *Writer, e: Explanation) Writer.Error!void {
         try ws.writeRow(w, l.line, l.column, l.construct);
         try w.print(" {d}\n", .{l.level});
     }
+    try writeNotCounted(w, e.nesting.decided, .text, "opens no level");
 
     try w.print("lines {d}", .{e.lines.value});
     try writeOver(w, e, .lines);
@@ -1193,7 +1217,7 @@ fn writeCognitiveText(w: *Writer, e: Explanation, ws: Widths) Writer.Error!void 
         try writeReason(w, c);
         try w.writeByte('\n');
     };
-    try writeNotCounted(w, e.cognitive.costs, .text);
+    try writeNotCounted(w, e.cognitive.costs, .text, "adds nothing");
 }
 
 /// How much of a cognitive cost is for its depth, and why it costs what it
@@ -1221,12 +1245,14 @@ fn writeLinesLeftOut(w: *Writer, e: Explanation) Writer.Error!void {
     if (l.returned > 0) try w.print(", {d} in the type it returns", .{l.returned});
 }
 
-/// For each kind of construct that adds nothing, one line: where each one
-/// is, and why. `branches` are a metric's branches or costs.
-fn writeNotCounted(w: *Writer, branches: anytype, format: enum { text, md }) Writer.Error!void {
-    for (branches, 0..) |b, i| {
-        if (b.adds > 0) continue;
-        const earlier = for (branches[0..i]) |p| {
+/// For each kind of construct that counts for nothing, one line: where
+/// each one is, what it does not do (`says`: "adds nothing"), and why.
+/// `items` are a metric's branches or costs, those that add something
+/// left out, or nesting's decisions made at compile time.
+fn writeNotCounted(w: *Writer, items: anytype, format: enum { text, md }, says: []const u8) Writer.Error!void {
+    for (items, 0..) |b, i| {
+        if (adds(b)) continue;
+        const earlier = for (items[0..i]) |p| {
             if (sameKind(p, b)) break true;
         } else false;
         if (earlier) continue;
@@ -1235,16 +1261,22 @@ fn writeNotCounted(w: *Writer, branches: anytype, format: enum { text, md }) Wri
             .md => try w.print("\n`{s}` at ", .{b.construct}),
         }
         var first = true;
-        for (branches[i..]) |q| if (sameKind(q, b)) {
+        for (items[i..]) |q| if (sameKind(q, b)) {
             try w.print("{s}{d}:{d}", .{ if (first) "" else ", ", q.line, q.column });
             first = false;
         };
-        try w.print(" adds nothing: {s}{s}\n", .{ b.why, if (format == .md) "." else "" });
+        try w.print(" {s}: {s}{s}\n", .{ says, b.why, if (format == .md) "." else "" });
     }
 }
 
+/// Whether `item` adds to its metric; a decision nesting lists has no
+/// `adds`, and adds nothing.
+fn adds(item: anytype) bool {
+    return @hasField(@TypeOf(item), "adds") and item.adds > 0;
+}
+
 fn sameKind(a: anytype, b: @TypeOf(a)) bool {
-    return a.adds == 0 and b.adds == 0 and std.mem.eql(u8, a.construct, b.construct) and std.mem.eql(u8, a.why, b.why);
+    return !adds(a) and !adds(b) and std.mem.eql(u8, a.construct, b.construct) and std.mem.eql(u8, a.why, b.why);
 }
 
 fn writeAt(w: *Writer, line: u32, column: u32, width: usize) Writer.Error!void {
@@ -1266,7 +1298,7 @@ fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
         try w.writeAll(": 1, and 1 for each of these.\n\n| at | construct |\n| --- | --- |\n");
         for (e.cyclomatic.branches) |b| if (b.adds > 0) try w.print("| {d}:{d} | `{s}` |\n", .{ b.line, b.column, b.construct });
     }
-    try writeNotCounted(w, e.cyclomatic.branches, .md);
+    try writeNotCounted(w, e.cyclomatic.branches, .md, "adds nothing");
     try writeCognitiveMarkdown(w, e);
 
     try w.print("\n**nesting {d}**", .{e.nesting.value});
@@ -1277,6 +1309,7 @@ fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
         try w.writeAll(": the deepest chain.\n\n| at | construct | level |\n| --- | --- | ---: |\n");
         for (e.nesting.chain) |l| try w.print("| {d}:{d} | `{s}` | {d} |\n", .{ l.line, l.column, l.construct, l.level });
     }
+    try writeNotCounted(w, e.nesting.decided, .md, "opens no level");
 
     try w.print("\n**lines {d}**", .{e.lines.value});
     try writeOver(w, e, .lines);
@@ -1311,7 +1344,7 @@ fn writeCognitiveMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
             try w.writeAll(" |\n");
         };
     }
-    try writeNotCounted(w, e.cognitive.costs, .md);
+    try writeNotCounted(w, e.cognitive.costs, .md, "adds nothing");
 }
 
 const sample =
@@ -1587,6 +1620,52 @@ test "write: a flat dispatch says its cyclomatic is held to no limit, in every f
         .{ report.Format.json, "\"dispatch\":true" },
         .{ report.Format.xml, " dispatch=\"true\"" },
         .{ report.Format.csv, ",cyclomatic,dispatch,,0," },
+    }) |case| {
+        var out: Writer.Allocating = .init(arena);
+        try write(&out.writer, case[0], explanations, .{ .version = "0.0.0" });
+        if (std.mem.find(u8, out.written(), case[1]) == null) {
+            std.debug.print("{t}: no {s} in:\n{s}\n", .{ case[0], case[1], out.written() });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "write: a decision made at compile time opens no level, in every format" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Two switches and an if, all on what is known at compile time, and a
+    // run-time if inside them at level 1.
+    const source =
+        \\fn kind(comptime T: type, x: u8) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .pointer => |p| switch (p.size) {
+        \\            .slice => if (p.child == u8) {
+        \\                if (x > 0) return 1;
+        \\            },
+        \\            else => {},
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    var tree = try Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    var search: Search = try .init(arena, &.{"kind"});
+    try search.file(arena, arena, "a.zig", &tree, .normal, .defaults);
+    var said: Messages = .{ .arena = arena, .echo = false };
+    const explanations = (try search.results(arena, &said)).explanations;
+    try std.testing.expectEqual(1, explanations[0].nesting.value);
+    try std.testing.expectEqual(3, explanations[0].nesting.decided.len);
+    const why = nesting.decided_why;
+    inline for (.{
+        .{ report.Format.text, "\nnesting 1: the deepest chain\n  5:17  if       1\n  switch at 2:5, 3:25 opens no level: " ++ why ++ "\n  if at 4:23 opens no level: " ++ why ++ "\n" },
+        .{ report.Format.md, "\n`switch` at 2:5, 3:25 opens no level: " ++ why ++ ".\n\n`if` at 4:23 opens no level: " ++ why ++ ".\n" },
+        .{ report.Format.json, "\"decided\":[{\"line\":2,\"column\":5,\"construct\":\"switch\",\"why\":\"" ++ why ++ "\"}," },
+        .{ report.Format.xml, "<decided line=\"4\" column=\"23\" construct=\"if\" why=\"" ++ why ++ "\"/>" },
+        .{ report.Format.csv, ",nesting,switch,3:25,0," ++ why ++ "\n" },
     }) |case| {
         var out: Writer.Allocating = .init(arena);
         try write(&out.writer, case[0], explanations, .{ .version = "0.0.0" });
