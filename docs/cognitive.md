@@ -446,11 +446,12 @@ Cognitive 1 for `Stack`; `Stack.push` has its own 1.
 An `if` or `switch` decided at compile time costs as any other: a reader
 still follows it. But it opens no level, since in any one instantiation
 what it holds is not nested: the code inside is at the depth it would
-be at without it. One is decided at compile time when it is in comptime
-code (a `comptime` block, a function that returns a type), or when what
-it decides on is known then: a `comptime` parameter and its fields, a
-type and what `@typeInfo`, `@sizeOf` and the like say of it, a
-constant. `gnarl skill counts` has the whole of it.
+be at without it. Nesting depth leaves it out the same way. One is
+decided at compile time when it is in comptime code (a `comptime`
+block, a function that returns a type), or when what it decides on is
+known then: a `comptime` parameter and its fields, a type and what
+`@typeInfo`, `@sizeOf` and the like say of it, a constant. `gnarl skill
+counts` has the whole of it.
 
 A compile-time assertion, an `if` with no `else` whose body is only
 `@compileError`, costs nothing, as `comptime assert(...)` would not; so

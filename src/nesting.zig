@@ -15,6 +15,13 @@
 //! which is the branch's level already; a `defer` or `errdefer`; and a
 //! `catch` or `orelse` whose handler is a value or a jump.
 //!
+//! Nor does a decision made at compile time (comptime_known.zig says which
+//! are): an `if` or `switch` so decided, and a compile-time assertion, an
+//! `orelse` or `catch` whose handler is only `@compileError`. In any one
+//! instantiation it goes one way, so what it holds is not nested for it,
+//! as cognitive.zig has it too. A loop, `inline` or not, is a level all
+//! the same.
+//!
 //! A function declared in a container inside this one is measured on its
 //! own, from 0. The container is a level of this one. A container the
 //! function returns, as `return struct {...};`, is the type it makes, not
@@ -26,6 +33,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
+const comptime_known = @import("comptime_known.zig");
 
 /// A node still to visit.
 const Item = struct {
@@ -52,6 +60,19 @@ pub const Level = struct {
     level: u32,
 };
 
+/// A decision made at compile time, which opens no level where one made
+/// at run time would.
+pub const Decision = struct {
+    /// Its keyword or operator.
+    token: Ast.TokenIndex,
+    /// As written: `if`, `else if`, `switch`, `orelse`, `catch`.
+    construct: []const u8,
+};
+
+/// Why a decision made at compile time opens no level, as --explain says
+/// it.
+pub const decided_why = "decided at compile time: one way in each instantiation";
+
 const Frame = struct {
     level: Level,
     /// The frame it is inside; the function's own, 0, is its own parent.
@@ -75,15 +96,29 @@ pub fn levels(arena: Allocator, tree: *const Ast, function: Node.Index, out: *st
 }
 
 /// The depth of `function`, as `depth` gives it, with the constructs that
-/// reach it appended to `chain`, outermost first. Allocated with `arena`.
-pub fn explain(arena: Allocator, tree: *const Ast, function: Node.Index, chain: *std.ArrayList(Level)) Allocator.Error!u32 {
-    var w: Walk = .{ .arena = arena, .tree = tree };
+/// reach it appended to `chain`, outermost first, and the decisions made
+/// at compile time that open no level appended to `decided`, in source
+/// order. Allocated with `arena`.
+pub fn explain(
+    arena: Allocator,
+    tree: *const Ast,
+    function: Node.Index,
+    chain: *std.ArrayList(Level),
+    decided: *std.ArrayList(Decision),
+) Allocator.Error!u32 {
+    var w: Walk = .{ .arena = arena, .tree = tree, .decisions = decided };
+    const first_decision = decided.items.len;
     const deepest = try w.run(function);
     const first = chain.items.len;
     var f = w.deepest_frame;
     while (f != 0) : (f = w.frames.items[f].parent) try chain.append(arena, w.frames.items[f].level);
     std.mem.reverse(Level, chain.items[first..]);
+    std.mem.sort(Decision, decided.items[first_decision..], {}, earlier);
     return deepest;
+}
+
+fn earlier(_: void, a: Decision, b: Decision) bool {
+    return a.token < b.token;
 }
 
 const Walk = struct {
@@ -94,8 +129,14 @@ const Walk = struct {
     frames: std.ArrayList(Frame) = .empty,
     deepest: u32 = 0,
     deepest_frame: u32 = 0,
+    /// Which decisions are made at compile time.
+    decided: comptime_known.Decided = .{},
+    /// Where to append each decision that opens no level for being made
+    /// at compile time; null when no one asks.
+    decisions: ?*std.ArrayList(Decision) = null,
 
     fn run(w: *Walk, function: Node.Index) Allocator.Error!u32 {
+        w.decided = try comptime_known.of(w.arena, w.tree, function);
         try w.frames.append(w.arena, .{ .level = .{ .token = 0, .construct = "", .level = 0 }, .parent = 0 });
         // The body alone: a struct in the signature, as a return or a
         // parameter's type, is no level of the code.
@@ -144,18 +185,18 @@ const Walk = struct {
         }
     }
 
-    /// An `if` is a level for its branches; an `else if` stays on its
-    /// `if`'s level.
+    /// An `if` is a level for its branches, unless it is decided at
+    /// compile time; an `else if` stays on its `if`'s level.
     fn ifElse(w: *Walk, item: Item) Allocator.Error!void {
         const tree = w.tree;
         const full = tree.fullIf(item.node).?;
-        const d = item.depth;
-        const f = try w.open(item.frame, tree.nodeMainToken(item.node), if (item.else_if) "else if" else "if", d + 1);
-        try w.push(.{ .node = full.ast.cond_expr, .depth = d, .frame = item.frame });
-        try w.push(.{ .node = full.ast.then_expr, .depth = d + 1, .frame = f, .body = true });
+        const construct = if (item.else_if) "else if" else "if";
+        const in = try w.enter(item, tree.nodeMainToken(item.node), construct, w.decided.get(item.node) != null);
+        try w.push(.{ .node = full.ast.cond_expr, .depth = item.depth, .frame = item.frame });
+        try w.push(.{ .node = full.ast.then_expr, .depth = in.depth, .frame = in.frame, .body = true });
         if (full.ast.else_expr.unwrap()) |e| switch (tree.nodeTag(e)) {
-            .if_simple, .@"if" => try w.push(.{ .node = e, .depth = d, .frame = item.frame, .else_if = true }),
-            else => try w.push(.{ .node = e, .depth = d + 1, .frame = f, .body = true }),
+            .if_simple, .@"if" => try w.push(.{ .node = e, .depth = item.depth, .frame = item.frame, .else_if = true }),
+            else => try w.push(.{ .node = e, .depth = in.depth, .frame = in.frame, .body = true }),
         };
     }
 
@@ -184,12 +225,13 @@ const Walk = struct {
         if (else_expr) |e| try w.push(.{ .node = e, .depth = d, .frame = f, .body = true });
     }
 
-    /// A `switch` is a level for its prongs.
+    /// A `switch` is a level for its prongs, unless it is decided at
+    /// compile time.
     fn switchOn(w: *Walk, item: Item) Allocator.Error!void {
         const full = w.tree.fullSwitch(item.node).?;
-        const f = try w.open(item.frame, w.tree.nodeMainToken(item.node), "switch", item.depth + 1);
+        const in = try w.enter(item, w.tree.nodeMainToken(item.node), "switch", w.decided.get(item.node) != null);
         try w.push(.{ .node = full.ast.condition, .depth = item.depth, .frame = item.frame });
-        for (full.ast.cases) |case| try w.push(.{ .node = case, .depth = item.depth + 1, .frame = f });
+        for (full.ast.cases) |case| try w.push(.{ .node = case, .depth = in.depth, .frame = in.frame });
     }
 
     /// A prong's body is the switch's level.
@@ -200,15 +242,15 @@ const Walk = struct {
     }
 
     /// A `catch` or `orelse` is a level when its handler is a block with
-    /// something in it.
+    /// something in it, unless it is a compile-time assertion.
     fn handler(w: *Walk, item: Item) Allocator.Error!void {
         const tree = w.tree;
         const token = tree.nodeMainToken(item.node);
         const lhs, const rhs = tree.nodeData(item.node).node_and_node;
         try w.push(.{ .node = lhs, .depth = item.depth, .frame = item.frame });
         if (!isFullBlock(tree, rhs)) return w.push(.{ .node = rhs, .depth = item.depth, .frame = item.frame });
-        const f = try w.open(item.frame, token, tree.tokenSlice(token), item.depth + 1);
-        try w.push(.{ .node = rhs, .depth = item.depth + 1, .frame = f, .body = true });
+        const in = try w.enter(item, token, tree.tokenSlice(token), w.decided.get(item.node) == .assertion);
+        try w.push(.{ .node = rhs, .depth = in.depth, .frame = in.frame, .body = true });
     }
 
     /// A labeled block is a level, unless it is a branch's body.
@@ -227,6 +269,19 @@ const Walk = struct {
         const f = try w.open(item.frame, token, w.tree.tokenSlice(token), item.depth + 1);
         try w.pushChildren(item.node, item.depth + 1, f);
     }
+
+    /// Where what the construct at `token`, in `item`, holds is: a level
+    /// of its own, or `item`'s level when the construct is `decided` at
+    /// compile time, which is then recorded as a decision.
+    fn enter(w: *Walk, item: Item, token: Ast.TokenIndex, construct: []const u8, decided: bool) Allocator.Error!Inside {
+        if (decided) {
+            if (w.decisions) |out| try out.append(w.arena, .{ .token = token, .construct = construct });
+            return .{ .depth = item.depth, .frame = item.frame };
+        }
+        return .{ .depth = item.depth + 1, .frame = try w.open(item.frame, token, construct, item.depth + 1) };
+    }
+
+    const Inside = struct { depth: u32, frame: u32 };
 
     /// Records a construct at `token` that opens `level`, inside `parent`,
     /// and returns its frame.
@@ -289,7 +344,8 @@ fn expectDepths(source: [:0]const u8, expected: []const u8) !void {
         try got.print(arena, "{s} {d}\n", .{ function.name, d });
         // The explanation is a chain from level 1 to the depth.
         var chain: std.ArrayList(Level) = .empty;
-        try std.testing.expectEqual(d, try explain(arena, &tree, function.node, &chain));
+        var decided: std.ArrayList(Decision) = .empty;
+        try std.testing.expectEqual(d, try explain(arena, &tree, function.node, &chain, &decided));
         try std.testing.expectEqual(d, chain.items.len);
         for (chain.items, 1..) |level, n| try std.testing.expectEqual(n, level.level);
     }
@@ -321,7 +377,9 @@ test "explain: the deepest chain, outermost first, as each construct is written"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var chain: std.ArrayList(Level) = .empty;
-    try std.testing.expectEqual(4, try explain(arena, &tree, (try functions.list(arena, &tree))[0].node, &chain));
+    var decided: std.ArrayList(Decision) = .empty;
+    try std.testing.expectEqual(4, try explain(arena, &tree, (try functions.list(arena, &tree))[0].node, &chain, &decided));
+    try std.testing.expectEqual(0, decided.items.len);
     var got: std.ArrayList(u8) = .empty;
     for (chain.items) |level| {
         const loc = tree.tokenLocation(0, level.token);
@@ -508,7 +566,8 @@ test "defer, errdefer and comptime blocks add no level" {
         \\    }
         \\}
     ,
-        // Each if is at 1.
+        // The ifs in the defer and errdefer are at 1; the one in the
+        // comptime block is decided at compile time and opens none.
         \\deferred 1
         \\
     );
@@ -541,7 +600,7 @@ test "a container declared inside is a level; its functions are measured on thei
 test "a container the function returns is no level, nor is anything in it" {
     try expectDepths(
         \\fn Box(comptime T: type) type {
-        \\    if (@sizeOf(T) == 0) @compileError("empty");
+        \\    inline for (@typeInfo(T).@"struct".fields) |field| _ = field;
         \\    return struct {
         \\        const Inner = struct {
         \\            const deep = blk: {
@@ -562,7 +621,7 @@ test "a container the function returns is no level, nor is anything in it" {
         \\    _ = S;
         \\}
     ,
-        // Box: the if, 1; the struct it returns, Inner, blk: and the
+        // Box: the inline for, 1; the struct it returns, Inner, blk: and the
         // switch are the type's. get: 0. local: a struct it declares and
         // does not return is a level, 1.
         \\Box 1
@@ -587,6 +646,150 @@ test "a container in the signature is no level; nesting is of the body" {
         \\takes 1
         \\
     );
+}
+
+test "an if or switch decided at compile time opens no level: what it holds is at its own" {
+    try expectDepths(
+        \\fn kind(comptime T: type) []const u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .pointer => |p| switch (p.size) {
+        \\            .slice => if (p.child == u8) return "string" else return "array",
+        \\            else => return "pointer",
+        \\        },
+        \\        else => return "other",
+        \\    }
+        \\}
+        \\fn runtimeInside(comptime T: type, x: u8) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .int => if (x > 0) {
+        \\            if (x > 1) return 2;
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    return 0;
+        \\}
+        \\fn knownIf(comptime n: usize, xs: []const u8) usize {
+        \\    if (n == 0) {
+        \\        for (xs) |x| {
+        \\            if (x == 0) return 0;
+        \\        }
+        \\    } else if (xs.len > n) {
+        \\        return n;
+        \\    }
+        \\    return xs.len;
+        \\}
+        \\fn knownChain(comptime n: u8) u8 {
+        \\    if (n == 0) return 0 else if (n == 1) return 1 else return 2;
+        \\}
+    ,
+        // kind: switch, switch and if, all decided, open none. runtimeInside:
+        // the switch opens none > if > if. knownIf: the decided if opens
+        // none > for > if; its else if is decided at run time, 1.
+        // knownChain: decided all the way.
+        \\kind 0
+        \\runtimeInside 2
+        \\knownIf 2
+        \\knownChain 0
+        \\
+    );
+}
+
+test "a compile-time assertion opens no level; a decided orelse with a real handler still does" {
+    try expectDepths(
+        \\fn assertIf(comptime T: type, x: T) T {
+        \\    if (@sizeOf(T) == 0) @compileError("empty");
+        \\    return x;
+        \\}
+        \\fn assertOrelse(opt: ?u8) u8 {
+        \\    return opt orelse {
+        \\        @compileError("missing");
+        \\    };
+        \\}
+        \\fn knownOrelse(comptime opt: ?u8) u8 {
+        \\    return opt orelse {
+        \\        log();
+        \\        return 0;
+        \\    };
+        \\}
+    ,
+        // The assertions open none. knownOrelse: its handler is a level, as
+        // cognitive.zig nests it.
+        \\assertIf 0
+        \\assertOrelse 0
+        \\knownOrelse 1
+        \\
+    );
+}
+
+test "a function that returns a type is comptime code: its ifs and switches open no level, its loops do" {
+    try expectDepths(
+        \\fn Pick(comptime T: type) type {
+        \\    if (@sizeOf(T) > 8) {
+        \\        switch (@typeInfo(T)) {
+        \\            .int => return u64,
+        \\            else => {},
+        \\        }
+        \\    }
+        \\    inline for (.{ u8, u16 }) |U| {
+        \\        if (@sizeOf(U) == @sizeOf(T)) return U;
+        \\    }
+        \\    return T;
+        \\}
+    ,
+        // The if and switch open none; inline for, 1, and the if in it none.
+        \\Pick 1
+        \\
+    );
+}
+
+test "explain: each decision made at compile time, in source order, as written" {
+    const functions = @import("functions.zig");
+    const gpa = std.testing.allocator;
+    const source =
+        \\fn f(comptime T: type, x: u8) u8 {
+        \\    if (@sizeOf(T) == 0) @compileError("empty");
+        \\    switch (@typeInfo(T)) {
+        \\        .int => if (x > 0) return 1,
+        \\        else => {},
+        \\    }
+        \\    if (T == u8) return 2 else if (T == u16) return 3;
+        \\    const n = x orelse {
+        \\        @compileError("never");
+        \\    };
+        \\    return n;
+        \\}
+    ;
+    var tree = try Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var chain: std.ArrayList(Level) = .empty;
+    var decided: std.ArrayList(Decision) = .empty;
+    try std.testing.expectEqual(1, try explain(arena, &tree, (try functions.list(arena, &tree))[0].node, &chain, &decided));
+    var got: std.ArrayList(u8) = .empty;
+    for (chain.items) |level| {
+        const loc = tree.tokenLocation(0, level.token);
+        try got.print(arena, "{d}:{d} {s} {d}\n", .{ loc.line + 1, loc.column + 1, level.construct, level.level });
+    }
+    try got.appendSlice(arena, "decided\n");
+    for (decided.items) |d| {
+        const loc = tree.tokenLocation(0, d.token);
+        try got.print(arena, "{d}:{d} {s}\n", .{ loc.line + 1, loc.column + 1, d.construct });
+    }
+    // The run-time if is the chain; the assertion, the switch, the if and
+    // its else if, and the orelse whose handler is only @compileError are
+    // decided.
+    try std.testing.expectEqualStrings(
+        \\4:17 if 1
+        \\decided
+        \\2:5 if
+        \\3:5 switch
+        \\7:5 if
+        \\7:32 else if
+        \\8:17 orelse
+        \\
+    , got.items);
 }
 
 test "a test block is measured as a function is" {

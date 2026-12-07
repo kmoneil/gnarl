@@ -20,6 +20,8 @@ pub const changes = [_]Version{
     // A decision made at compile time is no path, an assertion costs
     // nothing, and a decided if or switch opens no level.
     .{ .major = 0, .minor = 10, .patch = 0 },
+    // A decision made at compile time opens no nesting level.
+    .{ .major = 0, .minor = 11, .patch = 0 },
 };
 
 /// The golden fixtures (test/golden/*.zig) and their tables (*.txt) as
@@ -28,7 +30,7 @@ pub const changes = [_]Version{
 /// golden.zig fails until the release that goes out in joins `changes`
 /// and this names it; the test's message gives the hashes to set.
 pub const golden: Golden = .{
-    .release = .{ .major = 0, .minor = 10, .patch = 0 },
+    .release = .{ .major = 0, .minor = 11, .patch = 0 },
     .fixtures = "eaa119e9be1384a6",
     .tables = "8fc6574f0c107c1a",
 };
