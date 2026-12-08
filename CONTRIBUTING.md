@@ -15,6 +15,11 @@ formatting, and holds gnarl to its own complexity baseline. Pull requests
 to `main` need it green on Linux, macOS and Windows, in Debug, ReleaseSafe
 and ReleaseFast, and `zig build lint` clean.
 
+Zig keeps every build in `.zig-cache` and never trims it, so a few days
+of work can leave tens of GB there. `tools/cache_trim.sh` empties it
+once it is over 8 GB (`tools/cache_trim.sh 0` empties it now); run it
+now and then, never while a build runs. The next build is a full one.
+
 `zig build lint` needs `zigvet` and `zigdep` on the PATH
 (`brew install kmoneil/tap/zigvet kmoneil/tap/zigdep`). zigdep reports
 each use of a name the Zig building gnarl has deprecated, with what to
