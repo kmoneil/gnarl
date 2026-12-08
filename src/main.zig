@@ -25,7 +25,7 @@ const walk = @import("walk.zig");
 /// error, or gnarl run with nothing, prints of it.
 const synopsis =
     \\Usage: gnarl [--exclude <path>]... [--config <file>] [--check]
-    \\             [--baseline <file>] [--update-baseline]
+    \\             [--baseline <file>] [--update-baseline [--dry-run]]
     \\             [--all] [--top <n>] [--function <function>]... [--no-ignore]
     \\             [--format <format>] [--json] <path>...
     \\       gnarl --explain <function>... [<path>...]
@@ -82,7 +82,8 @@ const usage = synopsis ++
     \\Its .exclude globs leave out what they match, as what git ignores is:
     \\not read under a directory named, read when named outright.
     \\Its .gnarl names the release the code is judged by: a gnarl that
-    \\counts otherwise will not run --check, and warns on every other run.
+    \\counts otherwise will not run --check, and says what moving to it
+    \\would change of the baseline; it warns on every other run.
     \\
     \\  --exclude <path>  Skip this file or directory, named as gnarl prints
     \\                    paths: relative to the current directory. May be
@@ -100,7 +101,11 @@ const usage = synopsis ++
     \\                    --check holds to when it is there).
     \\  --update-baseline Write the baseline: each function now over a
     \\                    critical threshold, with its numbers, one a line.
-    \\                    What it held of files outside the paths is kept.
+    \\                    What it held of files outside the paths is kept,
+    \\                    and a # comment directly above an entry with it.
+    \\  --dry-run         With --update-baseline: write nothing, and say what
+    \\                    it would change of the baseline there, entry by
+    \\                    entry.
     \\  --all             List every function, within its limits or not.
     \\  --top <n>         List at most the n worst.
     \\  --function <function>
@@ -167,7 +172,7 @@ pub fn main(init: std.process.Init) !u8 {
     var said: messages.Messages = .{ .arena = arena };
     const settings = try loadConfig(init.gpa, arena, init.io, cwd, run.config, &said) orelse
         return stopEarly(&stdout_writer, run, said.items.items);
-    if (try judgedOtherwise(arena, run, settings, &said)) return stopEarly(&stdout_writer, run, said.items.items);
+    const refusal = try judgedOtherwise(arena, run, settings, &said);
     const c: Context = .{
         .gpa = init.gpa,
         .arena = arena,
@@ -178,6 +183,7 @@ pub fn main(init: std.process.Init) !u8 {
         .said = &said,
         .stdout_writer = &stdout_writer,
     };
+    if (refusal) |r| return refuseCheck(c, r);
     if (run.diff) |ref| return runDiff(c, ref);
     if (run.explain.len > 0) return runExplain(c);
     if (run.files) return runFiles(c);
@@ -428,23 +434,18 @@ fn runReport(c: Context) !u8 {
         .held => |h| h,
         .failed => return stopEarly(c.stdout_writer, c.run, c.said.items.items),
     } else null;
-    const picks = try c.arena.alloc(select.Selector, c.run.functions.len);
-    for (c.run.functions, picks) |text, *p| p.* = try select.Selector.parse(c.arena, text);
-    const files = try collectFiles(c, picks);
-    var rows: std.ArrayList(report.Row) = .empty;
-    const measured = try readFiles(c, files, ReportSink{ .rows = &rows, .arena = c.arena });
-    try report.rank(c.arena, rows.items, c.settings.classes);
-    const read: baseline.Read = .{ .files = files, .roots = try cleaned(c.arena, c.run.paths) };
-    var check = try runCheck(c, rows.items, held, read);
+    const m = try measureRows(c);
+    const measured = m.measured;
+    var check = try runCheck(c, m.rows, held, m.read);
     // --check fails a file in no class; every other run warns of it.
     if (c.run.check) {
         check.unclassed = measured.unclassed;
         check.failed = check.failed or measured.unclassed.len > 0;
     } else try warnUnclassed(c, measured.unclassed);
-    const listed = try report.list(c.arena, rows.items, try listing(c, rows.items, picks, files, check));
-    if (c.run.update_baseline) try updateBaseline(c, rows.items, read);
+    const listed = try report.list(c.arena, m.rows, try listing(c, m.rows, m.picks, m.read.files, check));
+    if (c.run.update_baseline) try updateBaseline(c, m.rows, m.read);
     const status = c.exitStatus(if (check.failed) 1 else 0);
-    report.write(c.out(), c.run.format, rows.items, listed, .{
+    report.write(c.out(), c.run.format, m.rows, listed, .{
         .version = build_options.version,
         .files = measured.files,
         .classes = c.settings.classes,
@@ -455,6 +456,34 @@ fn runReport(c: Context) !u8 {
     if (check.failures.len > 0) sayFailures(check);
     if (check.unclassed.len > 0) sayUnclassed(c.configPath(), check.unclassed);
     return status;
+}
+
+/// The functions of a report's run, measured and ranked.
+const Measurement = struct {
+    /// Worst first.
+    rows: []const report.Row,
+    measured: Measured,
+    /// The files read and the paths given.
+    read: baseline.Read,
+    /// The functions --function names.
+    picks: []const select.Selector,
+};
+
+/// Reads the files the paths and --function name, and measures and ranks
+/// every function in them.
+fn measureRows(c: Context) !Measurement {
+    const picks = try c.arena.alloc(select.Selector, c.run.functions.len);
+    for (c.run.functions, picks) |text, *p| p.* = try select.Selector.parse(c.arena, text);
+    const files = try collectFiles(c, picks);
+    var rows: std.ArrayList(report.Row) = .empty;
+    const measured = try readFiles(c, files, ReportSink{ .rows = &rows, .arena = c.arena });
+    try report.rank(c.arena, rows.items, c.settings.classes);
+    return .{
+        .rows = rows.items,
+        .measured = measured,
+        .read = .{ .files = files, .roots = try cleaned(c.arena, c.run.paths) },
+        .picks = picks,
+    };
 }
 
 /// Which of the ranked `rows` the report lists: --all, --top, and the
@@ -574,7 +603,12 @@ fn stopEarly(stdout_writer: *Io.File.Writer, run: Run, said: []const messages.Me
     return status;
 }
 
-const Held = struct { path: []const u8, base: baseline.Baseline };
+const Held = struct {
+    path: []const u8,
+    base: baseline.Baseline,
+    /// The file's bytes.
+    text: []const u8,
+};
 
 /// The baseline in the file `named`, or in complexity.baseline if there
 /// is one. `failed` when the file cannot be used: why is said in `said`.
@@ -596,14 +630,16 @@ fn loadBaseline(arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u
             return .failed;
         },
     };
-    return .{ .held = .{ .path = path, .base = base } };
+    return .{ .held = .{ .path = path, .base = base, .text = text } };
 }
 
 /// Writes the baseline of `rows`, keeping what the one there holds of
 /// files outside what the run `read`, unless a file could not be read:
 /// then what it held would be left out. Says what it changed of the one
-/// there.
+/// there. With --dry-run, writes nothing, and says what it would change,
+/// entry by entry.
 fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !void {
+    const dry = c.run.dry_run;
     const path = c.run.baseline orelse baseline.default_path;
     if (c.said.errors() > 0) return c.said.fail(path, "not written: a file that could not be read would be left out of it", .{});
     const old = try replaced(c, path);
@@ -611,16 +647,18 @@ fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !vo
     const next = try baseline.next(c.arena, rows, kept, if (old) |was| was.base else null);
     var text: Io.Writer.Allocating = .init(c.arena);
     baseline.render(&text.writer, next) catch return error.OutOfMemory;
-    c.cwd.writeFile(c.io, .{ .sub_path = path, .data = text.written() }) catch |err| return c.said.fail(path, "{t}", .{err});
+    if (!dry) c.cwd.writeFile(c.io, .{ .sub_path = path, .data = text.written() }) catch |err| return c.said.fail(path, "{t}", .{err});
     const n = next.written;
-    const also = if (kept.len == 0) "" else try c.arena.print(", and kept the {d} baselined in {s} outside the paths given", .{
-        kept.len, if (kept.len == 1) "a file" else "files",
+    const also = if (kept.len == 0) "" else try c.arena.print(", and {s} the {d} baselined in {s} outside the paths given", .{
+        if (dry) "keep" else "kept", kept.len, if (kept.len == 1) "a file" else "files",
     });
-    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("wrote {d} function{s} over a critical threshold{s}", .{ n, plural(n), also }) });
+    const wrote = if (dry) "--dry-run: nothing written; it would write" else "wrote";
+    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("{s} {d} function{s} over a critical threshold{s}", .{ wrote, n, plural(n), also }) });
     const was = old orelse return;
     try sayReplaced(c, path, try baseline.ratchet(c.arena, rows, c.settings.classes, was.base, read), .{
         .lost = next.lost,
         .same = std.mem.eql(u8, was.text, text.written()),
+        .would = if (dry) try baseline.changes(c.arena, was.base, next, rows) else null,
     });
 }
 
@@ -657,6 +695,8 @@ const Rewrite = struct {
     lost: []const baseline.Entry,
     /// Whether the file written is, byte for byte, the one replaced.
     same: bool,
+    /// Under --dry-run, each entry the rewrite would change.
+    would: ?[]const baseline.Change = null,
 };
 
 /// What --update-baseline changed of the baseline it replaced, `r` being
@@ -667,31 +707,74 @@ const Rewrite = struct {
 /// the same file.
 fn sayReplaced(c: Context, path: []const u8, r: baseline.Ratchet, rewrite: Rewrite) !void {
     const l = try loosened(c.arena, r.failures);
-    const counts = [_]struct { []const u8, usize }{
-        .{ "tightened", r.improved }, .{ "raised", l.raised }, .{ "added", l.added }, .{ "dropped", r.unneeded + r.gone },
-    };
-    var parts: std.ArrayList([]const u8) = .empty;
-    for (counts) |count| if (count[1] > 0) try parts.append(c.arena, try c.arena.print("{s} {d}", count));
-    const changed = try andList(c.arena, parts.items);
-    const idle = if (r.idle == 0) "" else try c.arena.print("{d} {s} changed only in numbers within {s} limits, which hold nothing back", .{
-        r.idle, if (changed.len > 0) "more" else if (r.idle == 1) "function" else "functions", if (r.idle == 1) "its" else "their",
-    });
-    const lost = rewrite.lost.len;
-    const comments = if (lost == 0) "" else try c.arena.print("{d} comment{s} went with the function{s} {s} above", .{
-        lost, plural(lost), plural(lost), if (lost == 1) "it was" else "they were",
-    });
+    const dry = rewrite.would != null;
     var clauses: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ changed, idle, comments }) |clause| if (clause.len > 0) try clauses.append(c.arena, clause);
+    for ([_][]const u8{ try replacedCounts(c.arena, r, l.raised, l.added), try commentsGone(c.arena, rewrite.lost.len, dry) }) |clause| {
+        if (clause.len > 0) try clauses.append(c.arena, clause);
+    }
     const what: []const u8 = if (clauses.items.len > 0)
         try std.mem.join(c.arena, "; ", clauses.items)
     else if (rewrite.same) "no change" else "the same functions and numbers, written afresh (its header, order, blank lines or line endings changed)";
+    const against = if (dry) "against the baseline there, that would be" else "against the baseline it replaced";
+    try c.said.add(.{
+        .level = .note,
+        .path = path,
+        .text = try c.arena.print("{s}: {s}", .{ against, what }),
+        .more = if (rewrite.would) |would| try wouldChange(c.arena, would, rewrite.lost) else try didChange(c.arena, l.lines, rewrite.lost),
+    });
+}
+
+/// How many functions a rewrite tightened, `raised`, `added` and dropped,
+/// and how many more moved only where a number holds nothing back; "" for
+/// none.
+fn replacedCounts(arena: std.mem.Allocator, r: baseline.Ratchet, raised: usize, added: usize) ![]const u8 {
+    const counts = [_]struct { []const u8, usize }{
+        .{ "tightened", r.improved }, .{ "raised", raised }, .{ "added", added }, .{ "dropped", r.unneeded + r.gone },
+    };
+    var parts: std.ArrayList([]const u8) = .empty;
+    for (counts) |count| if (count[1] > 0) try parts.append(arena, try arena.print("{s} {d}", count));
+    const changed = try andList(arena, parts.items);
+    if (r.idle == 0) return changed;
+    const idle = try arena.print("{d} {s} changed only in numbers within {s} limits, which hold nothing back", .{
+        r.idle, if (changed.len > 0) "more" else if (r.idle == 1) "function" else "functions", if (r.idle == 1) "its" else "their",
+    });
+    return if (changed.len > 0) arena.print("{s}; {s}", .{ changed, idle }) else idle;
+}
+
+/// That `lost` comments went with the functions they were above, or under
+/// --dry-run, are to; "" for none.
+fn commentsGone(arena: std.mem.Allocator, lost: usize, dry: bool) ![]const u8 {
+    if (lost == 0) return "";
+    const one = lost == 1;
+    return arena.print("{d} comment{s} {s} with the function{s} {s} above", .{
+        lost, plural(lost), if (dry) "to go" else "went", plural(lost), if (dry) (if (one) "it is" else "they are") else if (one) "it was" else "they were",
+    });
+}
+
+/// The lines under a rewrite's note: each function raised or added, and
+/// each comment that went with an entry dropped.
+fn didChange(arena: std.mem.Allocator, loosened_lines: []const []const u8, lost: []const baseline.Entry) ![]const []const u8 {
     var more: std.ArrayList([]const u8) = .empty;
-    try more.appendSlice(c.arena, l.lines);
-    for (rewrite.lost) |entry| {
-        try more.append(c.arena, try c.arena.print("{s}: dropped, and the comment above it:", .{try baseline.named(c.arena, entry.key)}));
-        for (entry.comment) |line| try more.append(c.arena, try c.arena.print("  {s}", .{line}));
+    try more.appendSlice(arena, loosened_lines);
+    for (lost) |entry| {
+        try more.append(arena, try arena.print("{s}: dropped, and the comment above it:", .{try baseline.named(arena, entry.key)}));
+        for (entry.comment) |line| try more.append(arena, try arena.print("  {s}", .{line}));
     }
-    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("against the baseline it replaced: {s}", .{what}), .more = more.items });
+    return more.items;
+}
+
+/// The lines under a dry run's note: each entry it would change, and
+/// under one to drop, the comment to go with it, which `lost` holds.
+fn wouldChange(arena: std.mem.Allocator, would: []const baseline.Change, lost: []const baseline.Entry) ![]const []const u8 {
+    var more: std.ArrayList([]const u8) = .empty;
+    for (would) |change| {
+        try more.append(arena, try change.describe(arena));
+        if (!change.comment) continue;
+        for (lost) |entry| if (std.mem.eql(u8, entry.key, change.key)) {
+            for (entry.comment) |line| try more.append(arena, try arena.print("  {s}", .{line}));
+        };
+    }
+    return more.items;
 }
 
 /// What --update-baseline let grow, from the `failures` of --check held to
@@ -815,36 +898,126 @@ fn loadConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, dir: Io.
 /// The release gnarl is, as `gnarl --version` prints it.
 const this_release = std.SemanticVersion.parse(build_options.version) catch @compileError("build.zig.zon's version is not a release: " ++ build_options.version);
 
-/// Whether the run stops because the configuration asks for a gnarl that
-/// counts otherwise. `--check`, the gate, will not hold code to rules
-/// other than the ones it asks for: that is an error, and it stops. Every
-/// other run is warned, and goes on.
-fn judgedOtherwise(arena: std.mem.Allocator, run: Run, settings: config.Config, said: *messages.Messages) std.mem.Allocator.Error!bool {
-    const asked = settings.gnarl orelse return false;
-    if (counting.alike(asked, this_release)) return false;
+/// Why --check will not run: the configuration asks for a gnarl that
+/// counts otherwise.
+const Refusal = struct {
+    /// The release asked for.
+    asked: std.SemanticVersion,
+    /// How it differs from this one, as the message begins.
+    asks: []const u8,
+};
+
+/// The refusal, when the run stops because the configuration asks for a
+/// gnarl that counts otherwise. `--check`, the gate, will not hold code to
+/// rules other than the ones it asks for: that is an error, and it stops.
+/// Every other run is warned, and goes on.
+fn judgedOtherwise(arena: std.mem.Allocator, run: Run, settings: config.Config, said: *messages.Messages) std.mem.Allocator.Error!?Refusal {
+    const asked = settings.gnarl orelse return null;
+    if (counting.alike(asked, this_release)) return null;
     const asks = if (asked.order(this_release) == .gt)
         try arena.print("asks for gnarl {f}, newer than this one, {s}, which cannot say how it counts", .{ asked, build_options.version })
     else
         try arena.print("asks for gnarl {f}, which counts differently from this one, {s}", .{ asked, build_options.version });
-    const path = run.config orelse config.default_path;
-    if (run.check) {
-        try said.add(.{
-            .level = .@"error",
-            .path = path,
-            .text = try arena.print("{s}: --check holds code only to the gnarl it asks for", .{asks}),
-            .more = try arena.dupe([]const u8, &.{
-                try arena.print("run gnarl {f}, or set .gnarl to \"{s}\" and rewrite the baseline with this one: gnarl --update-baseline <path>...", .{ asked, build_options.version }),
-            }),
-        });
-        return true;
-    }
+    if (run.check) return .{ .asked = asked, .asks = asks };
     try said.add(.{
         .level = .warning,
-        .path = path,
+        .path = run.config orelse config.default_path,
         .text = try arena.print("{s}: these numbers may not be the ones gnarl {f} gives", .{ asks, asked }),
     });
-    return false;
+    return null;
 }
+
+/// Refuses --check, exit 2, saying the two ways on, and of the second,
+/// what this gnarl makes of the code: whether setting `.gnarl` to it is
+/// the whole change, or which entries of the baseline a rewrite changes.
+fn refuseCheck(c: Context, refusal: Refusal) !u8 {
+    var more: std.ArrayList([]const u8) = .empty;
+    try more.append(c.arena, try c.arena.print("run gnarl {f}, or set .gnarl to \"{s}\" and rewrite the baseline with this one: gnarl --update-baseline <path>...", .{ refusal.asked, build_options.version }));
+    try more.appendSlice(c.arena, try forecast(c));
+    try c.said.add(.{
+        .level = .@"error",
+        .path = c.configPath(),
+        .text = try c.arena.print("{s}: --check holds code only to the gnarl it asks for", .{refusal.asks}),
+        .more = more.items,
+    });
+    return stopEarly(c.stdout_writer, c.run, c.said.items.items);
+}
+
+/// How many changed entries a refusal names; --dry-run names every one.
+const forecast_entries = 20;
+
+/// What this gnarl's --check and --update-baseline would make of the code,
+/// in lines for a refusal: nothing is written, and nothing said but these.
+/// None when a file or the baseline cannot be read: then there is nothing
+/// sure to say.
+fn forecast(c: Context) ![]const []const u8 {
+    var quiet: messages.Messages = .{ .arena = c.arena, .echo = false };
+    var q = c;
+    q.said = &quiet;
+    const held: ?Held = switch (try loadBaseline(c.arena, c.io, c.cwd, c.run.baseline, &quiet)) {
+        .none => null,
+        .held => |h| h,
+        .failed => return &.{},
+    };
+    const m = try measureRows(q);
+    if (quiet.errors() > 0) return &.{};
+    const r = try baseline.ratchet(c.arena, m.rows, c.settings.classes, if (held) |h| h.base else null, m.read);
+    var f: Forecast = .{ .failing = baseline.functionsFailing(r.failures), .unclassed = m.measured.unclassed.len };
+    if (held) |h| {
+        const next = try baseline.next(c.arena, m.rows, try baseline.outside(c.arena, h.base, m.read), h.base);
+        var text: Io.Writer.Allocating = .init(c.arena);
+        baseline.render(&text.writer, next) catch return error.OutOfMemory;
+        f.rewrite = .{
+            .path = h.path,
+            .same = std.mem.eql(u8, h.text, text.written()),
+            .changed = try baseline.changes(c.arena, h.base, next, m.rows),
+        };
+    }
+    return f.lines(c.arena);
+}
+
+/// What this gnarl makes of the code a refusal is about.
+const Forecast = struct {
+    /// How many functions --check fails, as the baseline is.
+    failing: usize,
+    /// How many files read are in no class, which --check fails.
+    unclassed: usize,
+    /// What --update-baseline would do to the baseline; null with none.
+    rewrite: ?struct {
+        path: []const u8,
+        /// Whether it would write the file that is there, byte for byte.
+        same: bool,
+        changed: []const baseline.Change,
+    } = null,
+
+    const this = build_options.version;
+
+    fn lines(f: Forecast, arena: std.mem.Allocator) ![]const []const u8 {
+        // Past the functions: a file in no class fails whatever they do.
+        const passes = if (f.unclassed == 0) "--check passes" else try arena.print("--check fails only the {d} file{s} in no class", .{ f.unclassed, plural(f.unclassed) });
+        const whole = if (f.unclassed == 0) ": setting .gnarl is the whole change" else "";
+        const fails = try arena.print("--check fails {d} function{s}", .{ f.failing, plural(f.failing) });
+        const rewrite = f.rewrite orelse return arena.dupe([]const u8, &.{if (f.failing == 0)
+            try arena.print("with gnarl {s}, no function is over a critical threshold, so with no baseline {s}{s}", .{ this, passes, whole })
+        else
+            try arena.print("with gnarl {s}, {s} over a critical threshold, and there is no baseline to hold {s}: gnarl --update-baseline <path>... writes one", .{ this, fails, if (f.failing == 1) "it" else "them" })});
+        const n = rewrite.changed.len;
+        // No entry changed is no function failing: each over a critical
+        // limit is held at its numbers.
+        if (n == 0) return arena.dupe([]const u8, &.{if (rewrite.same)
+            try arena.print("with gnarl {s}, --update-baseline leaves {s} as it is and {s}{s}", .{ this, rewrite.path, passes, whole })
+        else
+            try arena.print("with gnarl {s}, --update-baseline changes no entry of {s}, only how it is written (its header, order, blank lines or line endings), and {s}{s}", .{ this, rewrite.path, passes, whole })});
+        var out: std.ArrayList([]const u8) = .empty;
+        try out.append(arena, try arena.print("with gnarl {s}, {s} {s} {s} as it is, and --update-baseline changes {d} entr{s} of it:", .{
+            this, if (f.failing == 0) passes else fails, if (f.failing == 0) "with" else "against", rewrite.path, n, if (n == 1) "y" else "ies",
+        }));
+        const shown = @min(n, forecast_entries);
+        for (rewrite.changed[0..shown]) |change| try out.append(arena, try arena.print("  {s}", .{try change.describe(arena)}));
+        if (n > shown) try out.append(arena, try arena.print("  and {d} more: gnarl --update-baseline --dry-run <path>... names each", .{n - shown}));
+        return out.items;
+    }
+};
 
 /// A reader that stops early, as `gnarl src | head` does, closes the pipe:
 /// that ends the report quietly, with the status it would have had. Any
@@ -912,6 +1085,8 @@ const Run = struct {
     /// The baseline file named, if one is.
     baseline: ?[]const u8 = null,
     update_baseline: bool = false,
+    /// With --update-baseline: write nothing, and say what would change.
+    dry_run: bool = false,
     /// The commit to diff the work tree against, if one is given.
     diff: ?[]const u8 = null,
     /// List files and their imports rather than functions.
@@ -932,6 +1107,7 @@ const Run = struct {
             return "--check, --all, --top, --function, --baseline and --update-baseline are for the report, not --explain";
         }
         if (r.check and r.update_baseline) return "--update-baseline writes the baseline and --check holds to it: one at a time";
+        if (r.dry_run and !r.update_baseline) return "--dry-run is for --update-baseline: it says what that would change, and writes nothing";
         if (r.diff != null and (r.reportOnly() or r.baselineFlags() or r.explain.len > 0)) {
             return "--diff takes paths, --exclude, --config and --format; not --check, --explain, the baseline flags, --all, --top or --function";
         }
@@ -970,7 +1146,7 @@ fn noPathFor(arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error
 }
 
 /// The options that stand alone.
-const Flag = enum { @"--json", @"--check", @"--all", @"--no-ignore", @"--update-baseline", @"--files" };
+const Flag = enum { @"--json", @"--check", @"--all", @"--no-ignore", @"--update-baseline", @"--dry-run", @"--files" };
 
 /// The options that take a value, as `--top 5` or `--top=5`.
 const Option = enum { @"--exclude", @"--top", @"--function", @"--explain", @"--diff", @"--baseline", @"--config", @"--format" };
@@ -990,6 +1166,7 @@ const Parsing = struct {
             .@"--all" => p.run.all = true,
             .@"--no-ignore" => p.run.no_ignore = true,
             .@"--update-baseline" => p.run.update_baseline = true,
+            .@"--dry-run" => p.run.dry_run = true,
             .@"--files" => p.run.files = true,
         }
     }
@@ -1449,6 +1626,124 @@ test "--update-baseline keeps a comment above its entry, and says which went wit
     }
 }
 
+test "a .gnarl that counts otherwise: the refusal says what a rewrite with this gnarl would change" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const this = build_options.version;
+    const refused = "gnarl: complexity.zon: asks for gnarl 0.5.0, which counts differently from this one, " ++ this ++ ": --check holds code only to the gnarl it asks for\n" ++
+        "  run gnarl 0.5.0, or set .gnarl to \"" ++ this ++ "\" and rewrite the baseline with this one: gnarl --update-baseline <path>...\n";
+    const with = "  with gnarl " ++ this ++ ", ";
+    const f = "# f: kept flat on purpose.\na.zig\tf\t17\t17\t18\t1\t1\t1\n";
+    const sixteen = try branchy(arena, "f", 16);
+    // Null for no baseline, or no a.zig that parses.
+    const Step = struct { source: ?[]const u8 = null, zon: []const u8 = ".{ .gnarl = \"0.5.0\" }\n", was: ?[]const u8, says: []const u8 };
+    const steps = [_]Step{
+        // The baseline this gnarl would write: nothing to do but .gnarl.
+        .{ .source = sixteen, .was = baseline.header ++ f, .says = with ++ "--update-baseline leaves complexity.baseline as it is and --check passes: setting .gnarl is the whole change\n" },
+        // The same entries, written otherwise: no header.
+        .{ .source = sixteen, .was = f, .says = with ++ "--update-baseline changes no entry of complexity.baseline, only how it is written (its header, order, blank lines or line endings), and --check passes: setting .gnarl is the whole change\n" },
+        // Entries that would move and go, none of them a failure.
+        .{ .source = sixteen, .was = baseline.header ++ "a.zig\tf\t19\t17\t18\t2\t1\t1\n# g: why\na.zig\tg\t19\t17\t18\t2\t1\t1\n", .says = with ++ "--check passes with complexity.baseline as it is, and --update-baseline changes 2 entries of it:\n" ++
+            "    a.zig  f: cyclomatic 19 -> 17, nesting 2 -> 1\n" ++
+            "    a.zig  g: dropped (gone: renamed, moved or deleted), and the comment above it\n" },
+        // One that would be raised, which --check fails as the baseline is.
+        .{ .source = try branchy(arena, "f", 18), .was = baseline.header ++ f, .says = with ++ "--check fails 1 function against complexity.baseline as it is, and --update-baseline changes 1 entry of it:\n" ++
+            "    a.zig  f: cyclomatic 17 -> 19, cognitive 17 -> 19, lines 18 -> 20\n" },
+        // No baseline, and a function over: there is one to write.
+        .{ .source = sixteen, .was = null, .says = with ++ "--check fails 1 function over a critical threshold, and there is no baseline to hold it: gnarl --update-baseline <path>... writes one\n" },
+        // A file in no class fails --check whatever the baseline.
+        .{ .source = sixteen, .zon = ".{ .gnarl = \"0.5.0\", .normal = .{\"src/**\"} }\n", .was = baseline.header ++ f, .says = with ++ "--update-baseline leaves complexity.baseline as it is and --check fails only the 1 file in no class\n" },
+        // A file that does not parse, or a baseline that cannot be read:
+        // nothing sure to say, so only the refusal.
+        .{ .source = null, .was = baseline.header ++ f, .says = "" },
+        .{ .source = sixteen, .was = "a.zig\tf\t17\n", .says = "" },
+    };
+    for (steps) |step| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = step.source orelse "fn f( {}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "complexity.zon", .data = step.zon });
+        tmp.dir.deleteFile(io, "complexity.baseline") catch {};
+        if (step.was) |was| try tmp.dir.writeFile(io, .{ .sub_path = "complexity.baseline", .data = was });
+        try expectRun(tmp.dir, &.{ "--check", "." }, 2, "", try std.mem.concat(arena, u8, &.{ refused, step.says }));
+        // Nothing is written, whatever is said.
+        if (step.was) |was| {
+            try std.testing.expectEqualStrings(was, try tmp.dir.readFileAlloc(io, "complexity.baseline", arena, .limited(1 << 20)));
+        } else try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "complexity.baseline", .{}));
+    }
+
+    // More entries than a refusal names: the rest are counted, and
+    // --dry-run names each.
+    var many: std.ArrayList(u8) = .empty;
+    for (0..forecast_entries + 2) |i| try many.print(arena, "a.zig\tgone{d:0>2}\t19\t17\t18\t2\t1\t1\n", .{i});
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn a() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "complexity.zon", .data = ".{ .gnarl = \"0.5.0\" }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "complexity.baseline", .data = many.items });
+    const result = try runGnarl(tmp.dir, &.{ "--check", "." });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+    try std.testing.expect(std.mem.find(u8, result.stderr, "changes 22 entries of it:\n    a.zig  gone00: dropped") != null);
+    try std.testing.expect(std.mem.endsWith(u8, result.stderr, "    a.zig  gone19: dropped (gone: renamed, moved or deleted)\n    and 2 more: gnarl --update-baseline --dry-run <path>... names each\n"));
+    // json carries the lines, as the refusal's.
+    const doc = try runGnarl(tmp.dir, &.{ "--check", "--json", "." });
+    defer std.testing.allocator.free(doc.stdout);
+    defer std.testing.allocator.free(doc.stderr);
+    try std.testing.expect(std.mem.find(u8, doc.stdout, "\"  and 2 more: gnarl --update-baseline --dry-run <path>... names each\"") != null);
+}
+
+test "--update-baseline --dry-run writes nothing, and names each entry it would change" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const summary =
+        \\cyclomatic  cognitive  lines  nesting  params  weighted  location  function
+        \\      17!!       17!    18        1       1         1    a.zig:1   f
+        \\      17!!       17!    18        1       1         1    a.zig:20  h
+        \\
+        \\2 functions in 1 file: 2 over a critical threshold (!!), 0 more over a warning one (!).
+        \\
+    ++ thresholds_line;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = try std.mem.concat(arena, u8, &.{ try branchy(arena, "f", 16), try branchy(arena, "h", 16) }) });
+
+    // No baseline: what it would write, and none is made.
+    try expectRun(tmp.dir, &.{ "--update-baseline", "--dry-run", "a.zig" }, 0, summary, "gnarl: complexity.baseline: note: --dry-run: nothing written; it would write 2 functions over a critical threshold\n");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "complexity.baseline", .{}));
+
+    // Over one: f tightened, g gone with its comment, h added, and one of
+    // a file outside the path kept.
+    const was = baseline.header ++ "a.zig\tf\t19\t17\t18\t2\t1\t1\n# g: why\na.zig\tg\t19\t17\t18\t2\t1\t1\nb.zig\tb\t19\t17\t18\t2\t1\t1\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "complexity.baseline", .data = was });
+    const said =
+        \\gnarl: complexity.baseline: note: --dry-run: nothing written; it would write 2 functions over a critical threshold, and keep the 1 baselined in a file outside the paths given
+        \\gnarl: complexity.baseline: note: against the baseline there, that would be: tightened 1, added 1 and dropped 1; 1 comment to go with the function it is above
+        \\  a.zig  f: cyclomatic 19 -> 17, nesting 2 -> 1
+        \\  a.zig  g: dropped (gone: renamed, moved or deleted), and the comment above it
+        \\    # g: why
+        \\  a.zig  h: added at cyclomatic 17, cognitive 17, lines 18, nesting 1, params 1, params_weighted 1
+        \\
+    ;
+    try expectRun(tmp.dir, &.{ "--update-baseline", "--dry-run", "a.zig" }, 0, summary, said);
+    try std.testing.expectEqualStrings(was, try tmp.dir.readFileAlloc(io, "complexity.baseline", arena, .limited(1 << 20)));
+
+    // The real run then says the same counts, and a second dry run that
+    // nothing is left to change.
+    const wrote = try runGnarl(tmp.dir, &.{ "--update-baseline", "a.zig" });
+    defer std.testing.allocator.free(wrote.stdout);
+    defer std.testing.allocator.free(wrote.stderr);
+    try std.testing.expect(std.mem.find(u8, wrote.stderr, "against the baseline it replaced: tightened 1, added 1 and dropped 1; 1 comment went with the function it was above\n") != null);
+    try expectRun(tmp.dir, &.{ "--update-baseline", "--dry-run", "a.zig" }, 0, summary,
+        \\gnarl: complexity.baseline: note: --dry-run: nothing written; it would write 2 functions over a critical threshold, and keep the 1 baselined in a file outside the paths given
+        \\gnarl: complexity.baseline: note: against the baseline there, that would be: no change
+        \\
+    );
+}
+
 test "a baseline that cannot be used stops the run, and says where" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1895,8 +2190,9 @@ test "complexity.zon's .gnarl: a gnarl that counts otherwise will not --check, a
     // and the rest go on, warned.
     try tmp.dir.writeFile(io, .{ .sub_path = "complexity.zon", .data = ".{ .gnarl = \"0.5.0\" }\n" });
     const older = "gnarl: complexity.zon: asks for gnarl 0.5.0, which counts differently from this one, " ++ build_options.version;
+    const whole = "  with gnarl " ++ build_options.version ++ ", no function is over a critical threshold, so with no baseline --check passes: setting .gnarl is the whole change\n";
     try expectRun(tmp.dir, &.{ "--check", "." }, 2, "", older ++ ": --check holds code only to the gnarl it asks for\n" ++
-        "  run gnarl 0.5.0, or set .gnarl to \"" ++ build_options.version ++ "\" and rewrite the baseline with this one: gnarl --update-baseline <path>...\n");
+        "  run gnarl 0.5.0, or set .gnarl to \"" ++ build_options.version ++ "\" and rewrite the baseline with this one: gnarl --update-baseline <path>...\n" ++ whole);
     const warned = "gnarl: complexity.zon: warning: asks for gnarl 0.5.0, which counts differently from this one, " ++ build_options.version ++ ": these numbers may not be the ones gnarl 0.5.0 gives\n";
     try expectRun(tmp.dir, &.{ "--all", "." }, 0, all, warned);
     try expectRun(tmp.dir, &.{ "--update-baseline", "." }, 0,
@@ -1909,7 +2205,8 @@ test "complexity.zon's .gnarl: a gnarl that counts otherwise will not --check, a
     // know.
     try tmp.dir.writeFile(io, .{ .sub_path = "complexity.zon", .data = ".{ .gnarl = \"99.0.0\" }\n" });
     try expectRun(tmp.dir, &.{ "--check", "." }, 2, "", "gnarl: complexity.zon: asks for gnarl 99.0.0, newer than this one, " ++ build_options.version ++ ", which cannot say how it counts: --check holds code only to the gnarl it asks for\n" ++
-        "  run gnarl 99.0.0, or set .gnarl to \"" ++ build_options.version ++ "\" and rewrite the baseline with this one: gnarl --update-baseline <path>...\n");
+        "  run gnarl 99.0.0, or set .gnarl to \"" ++ build_options.version ++ "\" and rewrite the baseline with this one: gnarl --update-baseline <path>...\n" ++
+        "  with gnarl " ++ build_options.version ++ ", --update-baseline leaves complexity.baseline as it is and --check passes: setting .gnarl is the whole change\n");
 
     // json carries the warning, and the refusal.
     try tmp.dir.writeFile(io, .{ .sub_path = "complexity.zon", .data = ".{ .gnarl = \"0.5.0\" }\n" });
@@ -2196,6 +2493,8 @@ test "parseArgs: --baseline and --update-baseline" {
     try std.testing.expectEqualStrings("ci.baseline", run.baseline.?);
     try std.testing.expect((try parseArgs(arena, &.{ "--update-baseline", "." })).run.update_baseline);
     try std.testing.expectEqualStrings("--update-baseline writes the baseline and --check holds to it: one at a time", (try parseArgs(arena, &.{ "--check", "--update-baseline" })).usage_error);
+    try std.testing.expect((try parseArgs(arena, &.{ "--update-baseline", "--dry-run", "." })).run.dry_run);
+    try std.testing.expectEqualStrings("--dry-run is for --update-baseline: it says what that would change, and writes nothing", (try parseArgs(arena, &.{ "--check", "--dry-run", "." })).usage_error);
     try std.testing.expectEqualStrings("--baseline is for --check or --update-baseline", (try parseArgs(arena, &.{ "--baseline", "b" })).usage_error);
     try std.testing.expectEqualStrings("--baseline needs a file", (try parseArgs(arena, &.{ "--check", "--baseline" })).usage_error);
 }

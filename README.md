@@ -325,7 +325,8 @@ it.
 Releases of gnarl that count differently disagree on what passes, so
 `.gnarl = "0.7.0"` in `complexity.zon` names the release the code is
 judged by. A gnarl that counts otherwise will not run `--check`, and
-warns on every other run; CI can install the release the same line
+says what moving to it would change of the baseline (often nothing); it
+warns on every other run. CI can install the release the same line
 names (see [docs/ci.md](docs/ci.md)).
 
 ## Output for people and for programs

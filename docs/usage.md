@@ -19,6 +19,7 @@ nav_order: 3
 | `gnarl --diff <ref>` | Each function the change from commit `<ref>` to the work tree touched, before and after: worse, mixed, added, the same, better, removed, moved to another file. With no path, the whole work tree. |
 | `gnarl --check <path>...` | Exit 1 if a function is over a critical limit, or, held to a baseline, new or worse; with a `.normal` list in `complexity.zon`, also if a file read is in no class. Lists only what fails, so a pass prints nothing. |
 | `gnarl --update-baseline <path>...` | Write `complexity.baseline`: each function now over a critical limit, with its numbers. What it held of files outside the paths given is kept, and so is a `#` comment directly above an entry, which goes only with it. Over a baseline already there, it says what it tightened, raised, added and dropped, naming each function it raised or added and each comment that went with a function dropped. |
+| `gnarl --update-baseline --dry-run <path>...` | Write nothing, and say what the update would change of the baseline there: each entry it would add, move or drop. |
 | `gnarl --files <path>...` | Each file's fan-out, fan-in, the modules it imports, and its class with the glob that gave it, the most coupled first. |
 | `gnarl skill [<topic>...]` | Print the guide an AI agent needs, or the topics named: `counts`, `output`, `thresholds`. `--all` prints the whole guide; `--install <dir>` writes `<dir>/gnarl/SKILL.md`, which has the agent run `gnarl skill`. |
 
@@ -42,6 +43,7 @@ A `path:line` needs no path besides: gnarl reads only that file.
 | `--no-ignore` | Read what git ignores too. By default, in a git work tree, what git ignores is not read. |
 | `--config <file>` | Read the classes and thresholds from this file rather than `complexity.zon`. |
 | `--baseline <file>` | The baseline `--check` holds to, or `--update-baseline` writes, rather than `complexity.baseline`. |
+| `--dry-run` | With `--update-baseline`: write nothing, and say what it would change, entry by entry. |
 | `--all` | List every function, within its limits or not. |
 | `--top <n>` | List at most the n worst. |
 | `--function <function>` | List only this function, whatever its numbers. May be given more than once. |

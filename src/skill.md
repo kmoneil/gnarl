@@ -146,7 +146,10 @@ one). gnarl still reports what it could read.
   pass or fail would not be CI's. Run that release. Moving the repo to
   this one is a change of its own: set `.gnarl`, run
   `gnarl --update-baseline .` (or the paths `--check` is given), and
-  commit both.
+  commit both. The refusal's last lines say what that rewrite would do
+  here: nothing ("setting .gnarl is the whole change"), or each entry it
+  would change. `--update-baseline --dry-run` says the same of any
+  rewrite and writes nothing.
 - `--check` fails naming a file "in no class": complexity.zon has a
   `.normal` list, so every file is to be named in `.hot`, `.normal` or
   `.cold`. Add the file to the one it belongs in (code that runs per
