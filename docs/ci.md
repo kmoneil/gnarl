@@ -127,6 +127,32 @@ hold nothing back".
 A function is known by its path and its name, so a rename or a move to
 another file is a new function: update the baseline in the same change.
 
+### Saying why a function is kept
+
+A line starting `#` is a comment, and the place for a reason: why a
+function is over its limit and stays that way. Put it directly above the
+entry, with no blank line between:
+
+```
+# kind: one branch per wire code, a table in all but name; kept flat on purpose.
+src/wire.zig	kind	17	16	18	1	1	1
+```
+
+The comment is that entry's. An update keeps it above the entry wherever
+the entry sorts, and drops it only with the entry, naming it:
+
+```console
+$ gnarl --update-baseline .
+gnarl: complexity.baseline: note: wrote 0 functions over a critical threshold
+gnarl: complexity.baseline: note: against the baseline it replaced: dropped 1; 1 comment went with the function it was above
+  src/wire.zig  kind: dropped, and the comment above it:
+    # kind: one branch per wire code, a table in all but name; kept flat on purpose.
+```
+
+A comment with a blank line under it, or at the end of the file, is above
+no entry: it is the file's, and an update keeps it under the header.
+"no change" means the file written is the one that was there.
+
 ## In zig build
 
 A step in `build.zig` runs the check with `zig build test`:
