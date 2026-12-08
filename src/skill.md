@@ -95,7 +95,9 @@ baseline already there, the update says what it tightened, raised, added
 and dropped, and names each function it raised or added: those are debt
 let in, which `--check` failed. A number that moved within its critical
 limit is counted apart, since it holds nothing back; read the note rather
-than the diff of the file.
+than the diff of the file. A `#` line directly above an entry says why
+the function is kept: an update keeps it with the entry, and names it
+when the entry is dropped.
 
 gnarl reads only the paths it is given, `.` for the current directory;
 with none, it prints its usage and exits 2. A function given to

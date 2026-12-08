@@ -607,22 +607,30 @@ fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !vo
     const path = c.run.baseline orelse baseline.default_path;
     if (c.said.errors() > 0) return c.said.fail(path, "not written: a file that could not be read would be left out of it", .{});
     const old = try replaced(c, path);
-    const kept: []const baseline.Entry = if (old) |b| try baseline.outside(c.arena, b, read) else &.{};
+    const kept: []const baseline.Entry = if (old) |was| try baseline.outside(c.arena, was.base, read) else &.{};
+    const next = try baseline.next(c.arena, rows, kept, if (old) |was| was.base else null);
     var text: Io.Writer.Allocating = .init(c.arena);
-    const n = baseline.write(c.arena, &text.writer, rows, kept) catch return error.OutOfMemory;
+    baseline.render(&text.writer, next) catch return error.OutOfMemory;
     c.cwd.writeFile(c.io, .{ .sub_path = path, .data = text.written() }) catch |err| return c.said.fail(path, "{t}", .{err});
+    const n = next.written;
     const also = if (kept.len == 0) "" else try c.arena.print(", and kept the {d} baselined in {s} outside the paths given", .{
         kept.len, if (kept.len == 1) "a file" else "files",
     });
     try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("wrote {d} function{s} over a critical threshold{s}", .{ n, plural(n), also }) });
-    const b = old orelse return;
-    try sayReplaced(c, path, try baseline.ratchet(c.arena, rows, c.settings.classes, b, read));
+    const was = old orelse return;
+    try sayReplaced(c, path, try baseline.ratchet(c.arena, rows, c.settings.classes, was.base, read), .{
+        .lost = next.lost,
+        .same = std.mem.eql(u8, was.text, text.written()),
+    });
 }
+
+/// A baseline file read: what it holds, and its bytes.
+const Was = struct { base: baseline.Baseline, text: []const u8 };
 
 /// The baseline at `path` that --update-baseline replaces. Null when
 /// there is none, or it cannot be read, which is said: then what it held
 /// of files outside the paths given is lost.
-fn replaced(c: Context, path: []const u8) !?baseline.Baseline {
+fn replaced(c: Context, path: []const u8) !?Was {
     const lost = "no baselined function of a file outside the paths given is kept";
     const text = c.cwd.readFileAlloc(c.io, path, c.arena, .limited(1 << 28)) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -633,20 +641,31 @@ fn replaced(c: Context, path: []const u8) !?baseline.Baseline {
         },
     };
     var problem: baseline.Problem = undefined;
-    return baseline.parse(c.arena, text, &problem) catch |err| switch (err) {
+    const base = baseline.parse(c.arena, text, &problem) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.Invalid => {
             try c.said.add(.{ .level = .warning, .path = path, .line = problem.line, .text = "could not be read, so " ++ lost });
             return null;
         },
     };
+    return .{ .base = base, .text = text };
 }
+
+/// What of a rewrite the numbers do not show.
+const Rewrite = struct {
+    /// The entries dropped that had a comment above them.
+    lost: []const baseline.Entry,
+    /// Whether the file written is, byte for byte, the one replaced.
+    same: bool,
+};
 
 /// What --update-baseline changed of the baseline it replaced, `r` being
 /// --check held to that one: how many functions it tightened, raised,
 /// added and dropped, naming each raised or added, since --check failed
-/// those, and how many more moved only where a number holds nothing back.
-fn sayReplaced(c: Context, path: []const u8, r: baseline.Ratchet) !void {
+/// those, how many more moved only where a number holds nothing back, and
+/// each comment that went with the function it was above. "no change" is
+/// the same file.
+fn sayReplaced(c: Context, path: []const u8, r: baseline.Ratchet, rewrite: Rewrite) !void {
     const l = try loosened(c.arena, r.failures);
     const counts = [_]struct { []const u8, usize }{
         .{ "tightened", r.improved }, .{ "raised", l.raised }, .{ "added", l.added }, .{ "dropped", r.unneeded + r.gone },
@@ -657,10 +676,22 @@ fn sayReplaced(c: Context, path: []const u8, r: baseline.Ratchet) !void {
     const idle = if (r.idle == 0) "" else try c.arena.print("{d} {s} changed only in numbers within {s} limits, which hold nothing back", .{
         r.idle, if (changed.len > 0) "more" else if (r.idle == 1) "function" else "functions", if (r.idle == 1) "its" else "their",
     });
-    const what: []const u8 = if (changed.len > 0 and idle.len > 0)
-        try c.arena.print("{s}; {s}", .{ changed, idle })
-    else if (changed.len > 0) changed else if (idle.len > 0) idle else "no change";
-    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("against the baseline it replaced: {s}", .{what}), .more = l.lines });
+    const lost = rewrite.lost.len;
+    const comments = if (lost == 0) "" else try c.arena.print("{d} comment{s} went with the function{s} {s} above", .{
+        lost, plural(lost), plural(lost), if (lost == 1) "it was" else "they were",
+    });
+    var clauses: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ changed, idle, comments }) |clause| if (clause.len > 0) try clauses.append(c.arena, clause);
+    const what: []const u8 = if (clauses.items.len > 0)
+        try std.mem.join(c.arena, "; ", clauses.items)
+    else if (rewrite.same) "no change" else "the same functions and numbers, written afresh (its header, order, blank lines or line endings changed)";
+    var more: std.ArrayList([]const u8) = .empty;
+    try more.appendSlice(c.arena, l.lines);
+    for (rewrite.lost) |entry| {
+        try more.append(c.arena, try c.arena.print("{s}: dropped, and the comment above it:", .{try baseline.named(c.arena, entry.key)}));
+        for (entry.comment) |line| try more.append(c.arena, try c.arena.print("  {s}", .{line}));
+    }
+    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("against the baseline it replaced: {s}", .{what}), .more = more.items });
 }
 
 /// What --update-baseline let grow, from the `failures` of --check held to
@@ -1371,6 +1402,50 @@ test "--update-baseline says what it changed of the baseline it replaced, naming
         var written = try tmp.dir.readFileAlloc(io, "complexity.baseline", arena, .limited(1 << 20));
         while (std.mem.startsWith(u8, written, "#")) written = written[std.mem.findScalar(u8, written, '\n').? + 1 ..];
         try std.testing.expectEqualStrings(step.holds, written);
+    }
+}
+
+test "--update-baseline keeps a comment above its entry, and says which went with one dropped" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = "# f: one branch per wire code; kept flat on purpose.\na.zig\tf\t17\t17\t18\t1\t1\t1\n";
+    const g = "# g: to be split,\n# once its callers are.\na.zig\tg\t17\t17\t18\t1\t1\t1\n";
+    const wrote = "gnarl: complexity.baseline: note: wrote 2 functions over a critical threshold\n";
+    const both = try std.mem.concat(arena, u8, &.{ try branchy(arena, "f", 16), try branchy(arena, "g", 16) });
+    const Step = struct { source: []const u8, was: []const u8, stderr: []const u8, holds: []const u8 };
+    const steps = [_]Step{
+        // As it would be written: the same file, and only then "no change".
+        .{ .source = both, .was = baseline.header ++ f ++ g, .holds = baseline.header ++ f ++ g, .stderr = wrote ++
+            "gnarl: complexity.baseline: note: against the baseline it replaced: no change\n" },
+        // Out of order, under a note of the file's own: each comment
+        // sorts with its entry, and the file's stays under the header.
+        .{ .source = both, .was = baseline.header ++ g ++ f ++ "# reviewed each quarter\n", .holds = baseline.header ++ "# reviewed each quarter\n\n" ++ f ++ g, .stderr = wrote ++
+            "gnarl: complexity.baseline: note: against the baseline it replaced: the same functions and numbers, written afresh (its header, order, blank lines or line endings changed)\n" },
+        // g within its limits now: dropped, and its comment named.
+        .{ .source = try std.mem.concat(arena, u8, &.{ try branchy(arena, "f", 16), try branchy(arena, "g", 10) }), .was = baseline.header ++ f ++ g, .holds = baseline.header ++ f, .stderr =
+        \\gnarl: complexity.baseline: note: wrote 1 function over a critical threshold
+        \\gnarl: complexity.baseline: note: against the baseline it replaced: dropped 1; 1 comment went with the function it was above
+        \\  a.zig  g: dropped, and the comment above it:
+        \\    # g: to be split,
+        \\    # once its callers are.
+        \\
+        },
+    };
+    for (steps) |step| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = step.source });
+        try tmp.dir.writeFile(io, .{ .sub_path = "complexity.baseline", .data = step.was });
+        const result = try runGnarl(tmp.dir, &.{ "--update-baseline", "a.zig" });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqualStrings(step.stderr, result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+        try std.testing.expectEqualStrings(step.holds, try tmp.dir.readFileAlloc(io, "complexity.baseline", arena, .limited(1 << 20)));
+        // What was written passes --check, comments and all.
+        try expectRun(tmp.dir, &.{ "--check", "a.zig" }, 0, "", "");
     }
 }
 

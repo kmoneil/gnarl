@@ -11,6 +11,13 @@
 //! carriage return or backslash in a field is written `\t`, `\n`, `\r` or
 //! `\\`.
 //!
+//! A comment is a person's: why a function is over its limit and kept so.
+//! The `#` lines directly above an entry, with no blank line between, are
+//! that entry's: a rewrite keeps them above it wherever it sorts, and drops
+//! them only with it. A comment above no entry (a blank line or the end of
+//! the file follows it) is the file's, and a rewrite keeps it under the
+//! header.
+//!
 //! A function is known by its path and its qualified name, so a rename or
 //! a move to another file is a new function. A second function of the same
 //! name in one file is `name#2`, a third `name#3`, by order in the file.
@@ -29,7 +36,7 @@ const Metric = thresholds.Metric;
 pub const default_path = "complexity.baseline";
 
 /// The comment the file starts with.
-const header =
+pub const header =
     \\# gnarl baseline: the functions over a critical threshold when it was
     \\# written. gnarl --check fails a function that is new and over one, or
     \\# above its number here; gnarl --update-baseline rewrites this file.
@@ -43,11 +50,16 @@ pub const Entry = struct {
     /// The path with `/`, then a tab, then the name with its `#n`, if any.
     key: []const u8,
     values: [metrics.len]u32,
+    /// The `#` lines directly above it in the file, each as written.
+    comment: []const []const u8 = &.{},
 };
 
 pub const Baseline = struct {
     entries: []const Entry,
     by_key: std.StringHashMapUnmanaged(usize),
+    /// The comments above no entry, each a run of `#` lines, in the
+    /// file's order. The header is not one.
+    loose: []const []const []const u8 = &.{},
 
     pub fn get(b: Baseline, key: []const u8) ?Entry {
         const i = b.by_key.get(key) orelse return null;
@@ -63,23 +75,66 @@ pub const Problem = struct { line: u32, message: []const u8 };
 pub fn parse(arena: Allocator, text: []const u8, problem: *Problem) error{ OutOfMemory, Invalid }!Baseline {
     var entries: std.ArrayList(Entry) = .empty;
     var by_key: std.StringHashMapUnmanaged(usize) = .empty;
+    var comments: Comments = .{};
     var lines = std.mem.splitScalar(u8, text, '\n');
     var number: u32 = 0;
     while (lines.next()) |raw| {
         number += 1;
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        const entry = switch (try parseLine(arena, line)) {
+        if (line.len == 0) {
+            try comments.gap(arena);
+            continue;
+        }
+        if (line[0] == '#') {
+            try comments.line(arena, line);
+            continue;
+        }
+        var entry = switch (try parseLine(arena, line)) {
             .entry => |entry| entry,
             .bad => |message| return fail(problem, number, message),
         };
+        entry.comment = try comments.above(arena);
         const seen = try by_key.getOrPut(arena, entry.key);
         if (seen.found_existing) return fail(problem, number, "a function given twice");
         seen.value_ptr.* = entries.items.len;
         try entries.append(arena, entry);
     }
-    return .{ .entries = entries.items, .by_key = by_key };
+    try comments.gap(arena);
+    return .{ .entries = entries.items, .by_key = by_key, .loose = comments.loose.items };
 }
+
+/// The `#` lines of a baseline file, as it is read from the top: whose
+/// each is.
+const Comments = struct {
+    /// The header's lines not yet met, while the file is still in it.
+    header_left: ?std.mem.TokenIterator(u8, .scalar) = std.mem.tokenizeScalar(u8, header, '\n'),
+    /// The run of `#` lines being read: the next entry's, if one follows
+    /// it directly.
+    run: std.ArrayList([]const u8) = .empty,
+    /// The runs above no entry.
+    loose: std.ArrayList([]const []const u8) = .empty,
+
+    /// A `#` line: the header's, where the header is, or the run's.
+    fn line(c: *Comments, arena: Allocator, text: []const u8) Allocator.Error!void {
+        if (c.header_left) |*left| {
+            if (left.next()) |expected| if (std.mem.eql(u8, expected, text)) return;
+            c.header_left = null;
+        }
+        try c.run.append(arena, text);
+    }
+
+    /// A blank line, or the end of the file: the run is above no entry.
+    fn gap(c: *Comments, arena: Allocator) Allocator.Error!void {
+        c.header_left = null;
+        if (c.run.items.len > 0) try c.loose.append(arena, try c.run.toOwnedSlice(arena));
+    }
+
+    /// An entry: the run is its comment.
+    fn above(c: *Comments, arena: Allocator) Allocator.Error![]const []const u8 {
+        c.header_left = null;
+        return c.run.toOwnedSlice(arena);
+    }
+};
 
 /// A line of a baseline file read: its entry, or why it cannot be.
 const Line = union(enum) { entry: Entry, bad: []const u8 };
@@ -166,29 +221,74 @@ fn slashed(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return std.mem.replaceOwned(u8, arena, path, &.{std.Io.Dir.path.sep}, "/");
 }
 
-/// Writes the baseline of `rows`, ranked against `classes`: each function
+/// The baseline a run writes.
+pub const Next = struct {
+    /// Sorted, each with the comment the one replaced had above it.
+    entries: []const Entry,
+    /// The comments of the one replaced that were above no entry.
+    loose: []const []const []const u8,
+    /// How many of `entries` are functions of the run's rows.
+    written: usize,
+    /// The entries of the one replaced that had a comment and are not in
+    /// this one: their comments go with them.
+    lost: []const Entry,
+};
+
+/// The baseline of `rows`, ranked against their classes: each function
 /// over a critical threshold, and the entries `kept`, of files no row is
-/// of, sorted together. Returns how many functions of `rows` it wrote.
-pub fn write(arena: Allocator, w: *Writer, rows: []const Row, kept: []const Entry) (Allocator.Error || Writer.Error)!usize {
+/// of, sorted together. Each comment of `was`, the baseline it replaces,
+/// stays with its entry.
+pub fn next(arena: Allocator, rows: []const Row, kept: []const Entry, was: ?Baseline) Allocator.Error!Next {
     const row_keys = try keys(arena, rows);
     var lines: std.ArrayList(Entry) = .empty;
     try lines.appendSlice(arena, kept);
     for (rows, row_keys) |row, key| {
         for (row.trips) |trip| if (trip.level == .critical) {
-            try lines.append(arena, .{ .key = key, .values = values(row) });
+            const held = if (was) |b| b.get(key) else null;
+            try lines.append(arena, .{ .key = key, .values = values(row), .comment = if (held) |h| h.comment else &.{} });
             break;
         };
     }
     std.mem.sort(Entry, lines.items, {}, byKey);
+    var lost: std.ArrayList(Entry) = .empty;
+    if (was) |b| {
+        var there: std.StringHashMapUnmanaged(void) = .empty;
+        for (lines.items) |entry| try there.put(arena, entry.key, {});
+        for (b.entries) |entry| {
+            if (entry.comment.len > 0 and !there.contains(entry.key)) try lost.append(arena, entry);
+        }
+    }
+    return .{
+        .entries = lines.items,
+        .loose = if (was) |b| b.loose else &.{},
+        .written = lines.items.len - kept.len,
+        .lost = lost.items,
+    };
+}
+
+/// Writes `n` as the file: the header, the comments above no entry, each
+/// with a blank line under it so that it stays above none, then each
+/// entry under its comment.
+pub fn render(w: *Writer, n: Next) Writer.Error!void {
     try w.writeAll(header);
-    for (lines.items) |entry| {
+    for (n.loose) |comment| {
+        for (comment) |line| try w.print("{s}\n", .{line});
+        try w.writeByte('\n');
+    }
+    for (n.entries) |entry| {
+        for (entry.comment) |line| try w.print("{s}\n", .{line});
         const tab = std.mem.findScalar(u8, entry.key, '\t').?;
         try formats.field(w, .tsv, true, entry.key[0..tab]);
         try formats.field(w, .tsv, false, entry.key[tab + 1 ..]);
         for (entry.values) |value| try formats.fieldInt(w, .tsv, false, value);
         try w.writeByte('\n');
     }
-    return lines.items.len - kept.len;
+}
+
+/// `key`'s path and name, as a message names a baselined function.
+pub fn named(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
+    const tab = std.mem.findScalar(u8, key, '\t').?;
+    return arena.print("{s}  {s}", .{ key[0..tab], key[tab + 1 ..] });
 }
 
 fn byKey(_: void, a: Entry, b: Entry) bool {
@@ -421,7 +521,9 @@ test "write, then read back: the functions over a critical threshold, sorted, a 
     };
     try @import("report.zig").rank(arena, &rows, .defaults);
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.testing.expectEqual(4, try write(arena, &out.writer, &rows, &.{}));
+    const first = try next(arena, &rows, &.{}, null);
+    try std.testing.expectEqual(4, first.written);
+    try render(&out.writer, first);
     try std.testing.expectEqualStrings(header ++
         "src/a.zig\tS.a\t20\t20\t120\t0\t0\t0\n" ++
         "src/a.zig\tS.a#2\t16\t20\t10\t0\t0\t0\n" ++
@@ -441,7 +543,9 @@ test "write, then read back: the functions over a critical threshold, sorted, a 
         .{ .key = "src/aa.zig\tf\tg", .values = .{ 20, 0, 0, 0, 0, 0 } },
     };
     var again: std.Io.Writer.Allocating = .init(arena);
-    try std.testing.expectEqual(4, try write(arena, &again.writer, &rows, &kept));
+    const second = try next(arena, &rows, &kept, null);
+    try std.testing.expectEqual(4, second.written);
+    try render(&again.writer, second);
     try std.testing.expectEqualStrings(header ++
         "build.zig\tbuild\t16\t17\t18\t1\t1\t1\n" ++
         "src/a.zig\tS.a\t20\t20\t120\t0\t0\t0\n" ++
@@ -449,6 +553,96 @@ test "write, then read back: the functions over a critical threshold, sorted, a 
         "src/a.zig\ttest \"tab\\there\"\t40\t20\t3\t0\t0\t0\n" ++
         "src/aa.zig\tf\\tg\t20\t0\t0\t0\t0\t0\n" ++
         "src/b.zig\tparse\t30\t20\t20\t0\t0\t0\n", again.written());
+}
+
+test "a comment directly above an entry is its own: kept above it, sorted with it, dropped with it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: Problem = undefined;
+    // Out of order, with \r\n on a line, a comment of two lines, one above
+    // a function that is gone, one above a file outside the run, and three
+    // above no entry: under the header, in the middle, and at the end.
+    const was = try parse(arena, header ++
+        "# the file's own, since a blank line follows\n" ++
+        "\n" ++
+        "# parse: a table in all but name;\r\n" ++
+        "# kept flat on purpose.\n" ++
+        "src/b.zig\tparse\t30\t20\t20\t0\t0\t0\n" ++
+        "# gone: was to be split\n" ++
+        "src/a.zig\tgone\t30\t20\t20\t0\t0\t0\n" ++
+        "src/a.zig\tS.a\t25\t20\t120\t0\t0\t0\n" ++
+        "# in the middle\n" ++
+        "\n" ++
+        "# build: the build script's\n" ++
+        "build.zig\tbuild\t16\t17\t18\t1\t1\t1\n" ++
+        "# at the end", &problem);
+    try std.testing.expectEqual(3, was.loose.len);
+    try std.testing.expectEqual(2, was.get("src/b.zig\tparse").?.comment.len);
+    try std.testing.expectEqual(0, was.get("src/a.zig\tS.a").?.comment.len);
+
+    var rows = [_]Row{
+        sampleRow("src/b.zig", 40, "parse", 30, 20),
+        sampleRow("src/a.zig", 12, "S.a", 20, 120),
+    };
+    try @import("report.zig").rank(arena, &rows, .defaults);
+    const kept = try outside(arena, was, .{ .files = &.{ "src/a.zig", "src/b.zig" }, .roots = &.{"src"} });
+    const n = try next(arena, &rows, kept, was);
+    try std.testing.expectEqual(2, n.written);
+    try std.testing.expectEqual(1, n.lost.len);
+    try std.testing.expectEqualStrings("src/a.zig\tgone", n.lost[0].key);
+    try std.testing.expectEqualStrings("# gone: was to be split", n.lost[0].comment[0]);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try render(&out.writer, n);
+    const written = header ++
+        "# the file's own, since a blank line follows\n" ++
+        "\n" ++
+        "# in the middle\n" ++
+        "\n" ++
+        "# at the end\n" ++
+        "\n" ++
+        "# build: the build script's\n" ++
+        "build.zig\tbuild\t16\t17\t18\t1\t1\t1\n" ++
+        "src/a.zig\tS.a\t20\t20\t120\t0\t0\t0\n" ++
+        "# parse: a table in all but name;\n" ++
+        "# kept flat on purpose.\n" ++
+        "src/b.zig\tparse\t30\t20\t20\t0\t0\t0\n";
+    try std.testing.expectEqualStrings(written, out.written());
+
+    // Written again from what was written, it is the same file.
+    const reread = try parse(arena, written, &problem);
+    const same = try next(arena, &rows, try outside(arena, reread, .{ .files = &.{ "src/a.zig", "src/b.zig" }, .roots = &.{"src"} }), reread);
+    try std.testing.expectEqual(0, same.lost.len);
+    var again: std.Io.Writer.Allocating = .init(arena);
+    try render(&again.writer, same);
+    try std.testing.expectEqualStrings(written, again.written());
+}
+
+test "parse: the header is no comment, whole or cut short; a line of it changed is one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: Problem = undefined;
+    const entry = "a.zig\tf\t17\t16\t18\t1\t1\t1\n";
+    const whole = try parse(arena, header ++ entry, &problem);
+    try std.testing.expectEqual(0, whole.entries[0].comment.len);
+    try std.testing.expectEqual(0, whole.loose.len);
+    // Its first line alone, then a reason.
+    const first_line = "# gnarl baseline: the functions over a critical threshold when it was\n";
+    const short = try parse(arena, first_line ++ "# f: why\n" ++ entry, &problem);
+    try std.testing.expectEqualSlices(u8, "# f: why", short.entries[0].comment[0]);
+    try std.testing.expectEqual(1, short.entries[0].comment.len);
+    // A line that is the header's, but not where the header is.
+    const later = try parse(arena, header ++ "\n" ++ first_line ++ entry, &problem);
+    try std.testing.expectEqual(1, later.entries[0].comment.len);
+    // Nor is one of its lines under a line that is not its own.
+    const third_line = "# above its number here; gnarl --update-baseline rewrites this file.\n";
+    const broken = try parse(arena, first_line ++ "# f: why\n" ++ third_line ++ entry, &problem);
+    try std.testing.expectEqual(2, broken.entries[0].comment.len);
+    // No header at all.
+    const none = try parse(arena, "# f: why\n" ++ entry ++ "# g\n\n", &problem);
+    try std.testing.expectEqual(1, none.entries[0].comment.len);
+    try std.testing.expectEqual(1, none.loose.len);
 }
 
 test "parse: a bad line says which and why" {
