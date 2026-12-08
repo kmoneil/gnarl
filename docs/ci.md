@@ -206,6 +206,33 @@ counts otherwise to it, since it cannot know. Moving to a new release
 is one change: `.gnarl`, and `gnarl --update-baseline .` run with that
 release.
 
+A change in counting touches certain constructs, and code without them
+counts the same. So the refusal measures the code with the gnarl running
+and says what the move would do here:
+
+```console
+$ gnarl --check .
+gnarl: complexity.zon: asks for gnarl 0.10.1, which counts differently from this one, 0.11.0: --check holds code only to the gnarl it asks for
+  run gnarl 0.10.1, or set .gnarl to "0.11.0" and rewrite the baseline with this one: gnarl --update-baseline <path>...
+  with gnarl 0.11.0, --update-baseline leaves complexity.baseline as it is and --check passes: setting .gnarl is the whole change
+```
+
+Or, where the baseline would change, each entry that would:
+
+```console
+  with gnarl 0.11.0, --check passes with complexity.baseline as it is, and --update-baseline changes 2 entries of it:
+    src/x.zig  walk: nesting 4 -> 3
+    src/y.zig  keys: dropped (within its limits now)
+```
+
+It is still a refusal, and still exits 2. "The whole change" means the
+same baseline and the same `--check` result, not the same number for
+every function: one within its limits is in no baseline.
+
+`gnarl --update-baseline --dry-run .` says the same of any rewrite, and
+writes nothing: how many functions it would write, and each entry it
+would add, move or drop.
+
 ## In GitHub Actions
 
 A released binary, the one `complexity.zon` names, checked against its

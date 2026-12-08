@@ -285,6 +285,77 @@ pub fn render(w: *Writer, n: Next) Writer.Error!void {
     }
 }
 
+/// What a rewrite does to an entry of the baseline it replaces.
+pub const Change = struct {
+    key: []const u8,
+    what: What,
+    /// Whether a comment above the entry goes with it.
+    comment: bool = false,
+
+    pub const What = union(enum) {
+        /// Not held, and now is: at these numbers.
+        added: [metrics.len]u32,
+        /// Held at other numbers.
+        moved: struct { was: [metrics.len]u32, now: [metrics.len]u32 },
+        /// Dropped: its function is within every limit that holds it.
+        within,
+        /// Dropped: its function is not there.
+        gone,
+    };
+
+    /// As a line names it: `path  name: nesting 4 -> 3`.
+    pub fn describe(c: Change, arena: Allocator) Allocator.Error![]const u8 {
+        var line: std.ArrayList(u8) = .empty;
+        try line.print(arena, "{s}: ", .{try named(arena, c.key)});
+        switch (c.what) {
+            .added => |now| {
+                try line.appendSlice(arena, "added at");
+                for (metrics, now, 0..) |metric, value, m| try line.print(arena, "{s} {t} {d}", .{ if (m == 0) "" else ",", metric, value });
+            },
+            .moved => |moved| {
+                var first = true;
+                for (metrics, moved.was, moved.now) |metric, was, now| if (was != now) {
+                    try line.print(arena, "{s}{t} {d} -> {d}", .{ if (first) "" else ", ", metric, was, now });
+                    first = false;
+                };
+            },
+            .within => try line.appendSlice(arena, "dropped (within its limits now)"),
+            .gone => try line.appendSlice(arena, "dropped (gone: renamed, moved or deleted)"),
+        }
+        if (c.comment) try line.appendSlice(arena, ", and the comment above it");
+        return line.items;
+    }
+};
+
+/// Each entry that `n`, written over `was`, adds, moves or drops, by key.
+/// `rows` are what `n` was made of: a dropped entry whose function is
+/// among them is within its limits, and any other is gone.
+pub fn changes(arena: Allocator, was: Baseline, n: Next, rows: []const Row) Allocator.Error![]const Change {
+    var out: std.ArrayList(Change) = .empty;
+    var there: std.StringHashMapUnmanaged(void) = .empty;
+    for (n.entries) |entry| {
+        try there.put(arena, entry.key, {});
+        const held = was.get(entry.key) orelse {
+            try out.append(arena, .{ .key = entry.key, .what = .{ .added = entry.values } });
+            continue;
+        };
+        if (!std.mem.eql(u32, &held.values, &entry.values)) {
+            try out.append(arena, .{ .key = entry.key, .what = .{ .moved = .{ .was = held.values, .now = entry.values } } });
+        }
+    }
+    var present: std.StringHashMapUnmanaged(void) = .empty;
+    for (try keys(arena, rows)) |key| try present.put(arena, key, {});
+    for (was.entries) |entry| if (!there.contains(entry.key)) {
+        try out.append(arena, .{ .key = entry.key, .what = if (present.contains(entry.key)) .within else .gone, .comment = entry.comment.len > 0 });
+    };
+    std.mem.sort(Change, out.items, {}, struct {
+        fn before(_: void, a: Change, b: Change) bool {
+            return std.mem.order(u8, a.key, b.key) == .lt;
+        }
+    }.before);
+    return out.items;
+}
+
 /// `key`'s path and name, as a message names a baselined function.
 pub fn named(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
     const tab = std.mem.findScalar(u8, key, '\t').?;
@@ -616,6 +687,42 @@ test "a comment directly above an entry is its own: kept above it, sorted with i
     var again: std.Io.Writer.Allocating = .init(arena);
     try render(&again.writer, same);
     try std.testing.expectEqualStrings(written, again.written());
+}
+
+test "changes: what a rewrite adds, moves and drops, each as a line names it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: Problem = undefined;
+    const was = try parse(arena, "src/a.zig\tsame\t20\t20\t10\t0\t0\t0\n" ++
+        "src/a.zig\tmoved\t30\t20\t20\t4\t0\t0\n" ++
+        "# settled: why\n" ++
+        "src/a.zig\tsettled\t20\t20\t10\t0\t0\t0\n" ++
+        "src/a.zig\tgone\t20\t20\t10\t0\t0\t0\n" ++
+        "src/other.zig\telsewhere\t50\t0\t10\t0\t0\t0\n", &problem);
+    var rows = [_]Row{
+        sampleRow("src/a.zig", 1, "same", 20, 10),
+        sampleRow("src/a.zig", 20, "moved", 28, 20),
+        sampleRow("src/a.zig", 40, "settled", 12, 10),
+        sampleRow("src/a.zig", 60, "new", 16, 10),
+    };
+    rows[1].nesting = 3;
+    try @import("report.zig").rank(arena, &rows, .defaults);
+    const n = try next(arena, &rows, try outside(arena, was, read_a), was);
+    const found = try changes(arena, was, n, &rows);
+    const lines = [_][]const u8{
+        "src/a.zig  gone: dropped (gone: renamed, moved or deleted)",
+        "src/a.zig  moved: cyclomatic 30 -> 28, nesting 4 -> 3",
+        "src/a.zig  new: added at cyclomatic 16, cognitive 20, lines 10, nesting 0, params 0, params_weighted 0",
+        "src/a.zig  settled: dropped (within its limits now), and the comment above it",
+    };
+    try std.testing.expectEqual(lines.len, found.len);
+    for (lines, found) |line, change| try std.testing.expectEqualStrings(line, try change.describe(arena));
+    // Written over what it wrote, nothing changes.
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try render(&out.writer, n);
+    const again = try parse(arena, out.written(), &problem);
+    try std.testing.expectEqual(0, (try changes(arena, again, try next(arena, &rows, try outside(arena, again, read_a), again), &rows)).len);
 }
 
 test "parse: the header is no comment, whole or cut short; a line of it changed is one" {
