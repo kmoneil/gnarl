@@ -7,13 +7,15 @@ const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 
 const Row = @import("report.zig").Row;
+const mended = @import("utf8.zig").mended;
 
 pub const Selector = union(enum) {
     /// `path:line`: the function there, as the report prints it, or the
     /// innermost one around that line. `path:A-B`: the innermost one
     /// around lines A to B, and what those lines cost.
     at: At,
-    /// A qualified name, or its last segments.
+    /// A qualified name, or its last segments, mended as the names read
+    /// from a source are.
     name: []const u8,
 
     pub const At = struct {
@@ -34,7 +36,7 @@ pub const Selector = union(enum) {
                 return .{ .at = .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{text[0..colon]}), .line = lines[0], .last = lines[1] } };
             };
         }
-        return .{ .name = text };
+        return .{ .name = try mended(arena, text) };
     }
 };
 

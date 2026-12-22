@@ -252,7 +252,7 @@ fn byPath(_: void, a: File, b: File) bool {
 }
 
 /// The file at `ref`, as git has it, ready to parse.
-pub fn oldSource(arena: Allocator, io: Io, ref: []const u8, file: File) Allocator.Error!?[:0]const u8 {
+pub fn oldSource(arena: Allocator, io: Io, ref: []const u8, file: File) Allocator.Error!?[:0]u8 {
     const shown = try git(arena, io, &.{ "git", "show", try arena.print("{s}:./{s}", .{ ref, file.git_path }) }) orelse return null;
     if (!shown.ok) return null;
     return try arena.dupeSentinel(u8, shown.stdout, 0);

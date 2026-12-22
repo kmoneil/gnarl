@@ -21,6 +21,7 @@ const formats = @import("formats.zig");
 const messages = @import("messages.zig");
 const Message = messages.Message;
 const report = @import("report.zig");
+const mended = @import("utf8.zig").mended;
 const Class = @import("thresholds.zig").Class;
 
 pub const File = struct {
@@ -65,7 +66,8 @@ pub fn of(arena: Allocator, path: []const u8, tree: *const Ast) Allocator.Error!
     return .{ .path = path, .imports = try sorted(arena, files.keys()), .modules = try sorted(arena, modules.keys()) };
 }
 
-/// The string `node` imports, if it is an `@import` of a string literal.
+/// The string `node` imports, if it is an `@import` of a string literal;
+/// mended, since an escape in it can spell any byte.
 fn importOf(arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Error!?[]const u8 {
     switch (tree.nodeTag(node)) {
         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
@@ -75,10 +77,11 @@ fn importOf(arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Erro
     var buffer: [2]Node.Index = undefined;
     const params = tree.builtinCallParams(&buffer, node).?;
     if (params.len == 0 or tree.nodeTag(params[0]) != .string_literal) return null;
-    return std.zig.string_literal.parseAlloc(arena, tree.tokenSlice(tree.nodeMainToken(params[0]))) catch |err| switch (err) {
+    const target = std.zig.string_literal.parseAlloc(arena, tree.tokenSlice(tree.nodeMainToken(params[0]))) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => null,
+        else => return null,
     };
+    return try mended(arena, target);
 }
 
 fn isFile(target: []const u8) bool {
