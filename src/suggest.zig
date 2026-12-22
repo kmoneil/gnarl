@@ -19,6 +19,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
+const comptime_known = @import("comptime_known.zig");
 const flow = @import("flow.zig");
 const functions = @import("functions.zig");
 const regions = @import("regions.zig");
@@ -75,9 +76,10 @@ pub const Candidate = struct {
 pub const Totals = struct { cyclomatic: u32, cognitive: u32, lines: u32 };
 
 /// At most `n` ranges of `function` worth lifting out, best first, none
-/// overlapping another. Allocated with `arena`.
-pub fn best(arena: Allocator, tree: *const Ast, function: functions.Function, totals: Totals, n: usize) Allocator.Error![]const Candidate {
-    const facts: regions.Facts = try .of(arena, tree, function.node);
+/// overlapping another. `decided` is its decisions made at compile time.
+/// Allocated with `arena`.
+pub fn best(arena: Allocator, tree: *const Ast, function: functions.Function, decided: comptime_known.Decided, totals: Totals, n: usize) Allocator.Error![]const Candidate {
+    const facts: regions.Facts = try .of(arena, tree, function.node, decided);
     const jumps = try regions.jumps(arena, tree, function.node);
     var all: std.ArrayList(Candidate) = .empty;
     for (try spans(arena, tree, function.node)) |span| {
@@ -191,12 +193,13 @@ test "the prongs of a switch that holds it all are the cuts, best first" {
     const cyclomatic = @import("cyclomatic.zig");
     const cognitive = @import("cognitive.zig");
     const lines = @import("lines.zig");
+    const decided = try comptime_known.of(arena, &tree, function);
     const totals: Totals = .{
-        .cyclomatic = try cyclomatic.count(arena, &tree, function.node),
-        .cognitive = try cognitive.count(arena, &tree, function.node),
+        .cyclomatic = try cyclomatic.count(arena, &tree, function.node, decided),
+        .cognitive = try cognitive.count(arena, &tree, function.node, decided),
         .lines = try lines.count(arena, &tree, function.node),
     };
-    const found = try best(arena, &tree, function, totals, 3);
+    const found = try best(arena, &tree, function, decided, totals, 3);
     var got: std.ArrayList(u8) = .empty;
     for (found) |c| {
         try got.print(arena, "{d}-{d} keeps {d}/{d} lifts {d}/{d} params {d} gives {d} leaving {d}\n", .{

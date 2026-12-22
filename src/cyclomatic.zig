@@ -31,11 +31,13 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const comptime_known = @import("comptime_known.zig");
+const Decided = comptime_known.Decided;
 
 /// The cyclomatic complexity of `function`, a `fn_decl` or `test_decl`.
-/// The working memory is allocated with `arena`.
-pub fn count(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!u32 {
-    return walk(arena, tree, function, null);
+/// `decided` is its decisions made at compile time. The working memory is
+/// allocated with `arena`.
+pub fn count(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided) Allocator.Error!u32 {
+    return walk(arena, tree, function, decided, null);
 }
 
 /// A construct the count looked at: one that adds 1, or one a reader may
@@ -58,20 +60,19 @@ pub const Branch = struct {
 /// The count of `function`, as `count` gives it, with each construct it
 /// looked at appended to `branches` in source order. Allocated with
 /// `arena`.
-pub fn explain(arena: Allocator, tree: *const Ast, function: Node.Index, branches: *std.ArrayList(Branch)) Allocator.Error!u32 {
+pub fn explain(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided, branches: *std.ArrayList(Branch)) Allocator.Error!u32 {
     const first = branches.items.len;
-    const total = try walk(arena, tree, function, branches);
+    const total = try walk(arena, tree, function, decided, branches);
     std.mem.sort(Branch, branches.items[first..], {}, Branch.before);
     return total;
 }
 
-fn walk(arena: Allocator, tree: *const Ast, function: Node.Index, sink: ?*std.ArrayList(Branch)) Allocator.Error!u32 {
+fn walk(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided, sink: ?*std.ArrayList(Branch)) Allocator.Error!u32 {
     var total: u32 = 1;
     var stack: std.ArrayList(Node.Index) = .empty;
     // The ifs that are another if's else, which an explanation calls
     // `else if`. An if is visited before its else.
     var else_ifs: std.AutoHashMapUnmanaged(Node.Index, void) = .empty;
-    const decided = try comptime_known.of(arena, tree, function);
     try children.appendCode(arena, tree, function, &stack);
     while (stack.pop()) |node| {
         switch (tree.nodeTag(node)) {
@@ -238,11 +239,12 @@ fn expectCounts(source: [:0]const u8, expected: []const u8) !void {
 
     var got: std.ArrayList(u8) = .empty;
     for (try functions.list(arena, &tree)) |function| {
-        const total = try count(arena, &tree, function.node);
+        const decided = try comptime_known.of(arena, &tree, function);
+        const total = try count(arena, &tree, function.node, decided);
         try got.print(arena, "{s} {d}\n", .{ function.name, total });
         // The explanation adds up to the count.
         var branches: std.ArrayList(Branch) = .empty;
-        try std.testing.expectEqual(total, try explain(arena, &tree, function.node, &branches));
+        try std.testing.expectEqual(total, try explain(arena, &tree, function.node, decided, &branches));
         var sum: u32 = 1;
         for (branches.items) |branch| sum += branch.adds;
         try std.testing.expectEqual(total, sum);
@@ -263,8 +265,9 @@ fn expectBranches(source: [:0]const u8, expected: []const u8) !void {
     const arena = arena_state.allocator();
 
     const function = (try functions.list(arena, &tree))[0];
+    const decided = try comptime_known.of(arena, &tree, function);
     var branches: std.ArrayList(Branch) = .empty;
-    _ = try explain(arena, &tree, function.node, &branches);
+    _ = try explain(arena, &tree, function.node, decided, &branches);
     var got: std.ArrayList(u8) = .empty;
     for (branches.items) |branch| {
         const loc = tree.tokenLocation(0, branch.token);

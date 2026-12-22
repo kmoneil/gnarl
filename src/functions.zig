@@ -42,6 +42,17 @@ pub const Function = struct {
     /// The names that container gives `@This()`, as `const Self =
     /// @This();` does: one list for all its functions.
     this_names: []const Ast.TokenIndex,
+    /// What it is declared in, `container` or a function in that, and
+    /// what that is in, up to the file.
+    around: *const Around,
+};
+
+/// A container, a function or a test block, and what it is in. A list
+/// linked outward, so what is declared in one shares it.
+pub const Around = struct {
+    node: Node.Index,
+    /// Null for the file.
+    out: ?*const Around,
 };
 
 /// One link in the chain of names from a node up to the file.
@@ -61,6 +72,7 @@ const Item = struct {
     container: Node.Index,
     container_name: ?Ast.TokenIndex,
     this_names: []const Ast.TokenIndex,
+    around: *const Around,
     /// The name the `const` or `var` it is part of gives it, if it is one's
     /// type or value.
     given_name: ?Ast.TokenIndex,
@@ -77,7 +89,10 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
     // runs out of call stack.
     var stack: std.ArrayList(Item) = .empty;
     var kids: std.ArrayList(Node.Index) = .empty;
+    const file = try arena.create(Around);
+    file.* = .{ .node = .root, .out = null };
     try stack.append(arena, .{
+        .around = file,
         .node = .root,
         .scope = 0,
         .container = .root,
@@ -100,12 +115,19 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
                 .container = item.container,
                 .container_name = item.container_name,
                 .this_names = item.this_names,
+                .around = item.around,
             });
         }
         var next = item;
         next.scope = scope;
         next.given_name = null;
-        if (children.isContainer(tree.nodeTag(item.node))) {
+        const holds = children.isContainer(tree.nodeTag(item.node));
+        if (holds or kindOf(tree, item.node) != null) {
+            const inner = try arena.create(Around);
+            inner.* = .{ .node = item.node, .out = item.around };
+            next.around = inner;
+        }
+        if (holds) {
             var buffer: [2]Node.Index = undefined;
             next.container = item.node;
             next.container_name = item.given_name;

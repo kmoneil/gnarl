@@ -38,15 +38,17 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const comptime_known = @import("comptime_known.zig");
+const Decided = comptime_known.Decided;
 const Why = comptime_known.Why;
 
 /// Why a decision made at compile time costs what it does.
 const at_compile_time = "decided at compile time: what it holds is not nested for it";
 
-/// The cognitive complexity of `function`, a `fn_decl` or `test_decl`. The
-/// working memory is allocated with `arena`.
-pub fn count(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!u32 {
-    var w: Walk = .{ .arena = arena, .tree = tree, .sink = null };
+/// The cognitive complexity of `function`, a `fn_decl` or `test_decl`.
+/// `decided` is its decisions made at compile time. The working memory is
+/// allocated with `arena`.
+pub fn count(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided) Allocator.Error!u32 {
+    var w: Walk = .{ .arena = arena, .tree = tree, .decided = decided, .sink = null };
     return w.run(function);
 }
 
@@ -74,9 +76,9 @@ pub const Cost = struct {
 
 /// The count of `function`, as `count` gives it, with each construct it
 /// charged appended to `costs` in source order. Allocated with `arena`.
-pub fn explain(arena: Allocator, tree: *const Ast, function: Node.Index, costs: *std.ArrayList(Cost)) Allocator.Error!u32 {
+pub fn explain(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided, costs: *std.ArrayList(Cost)) Allocator.Error!u32 {
     const first = costs.items.len;
-    var w: Walk = .{ .arena = arena, .tree = tree, .sink = costs };
+    var w: Walk = .{ .arena = arena, .tree = tree, .decided = decided, .sink = costs };
     const total = try w.run(function);
     std.mem.sort(Cost, costs.items[first..], {}, Cost.before);
     return total;
@@ -134,10 +136,9 @@ const Walk = struct {
     ops: std.ArrayList(Node.Index) = .empty,
     region: std.ArrayList(Node.Index) = .empty,
     /// The decisions made at compile time.
-    decided: comptime_known.Decided = .{},
+    decided: Decided,
 
     fn run(w: *Walk, function: Node.Index) Allocator.Error!u32 {
-        w.decided = try comptime_known.of(w.arena, w.tree, function);
         try w.frames.append(w.arena, .{ .kind = .function, .label = null, .parent = 0 });
         try w.pushChildren(function, 0, 0, .other);
         while (w.stack.pop()) |item| try w.visit(item);
@@ -451,10 +452,11 @@ const testing = struct {
         const tree = try parse(arena, source);
         var got: std.ArrayList(u8) = .empty;
         for (try functions.list(arena, &tree)) |function| {
-            const total = try count(arena, &tree, function.node);
+            const decided = try comptime_known.of(arena, &tree, function);
+            const total = try count(arena, &tree, function.node, decided);
             try got.print(arena, "{s} {d}\n", .{ function.name, total });
             var costs: std.ArrayList(Cost) = .empty;
-            try std.testing.expectEqual(total, try explain(arena, &tree, function.node, &costs));
+            try std.testing.expectEqual(total, try explain(arena, &tree, function.node, decided, &costs));
             var sum: u32 = 0;
             for (costs.items) |cost| sum += cost.adds;
             try std.testing.expectEqual(total, sum);
@@ -474,8 +476,9 @@ const testing = struct {
         const by_line = try arena.alloc(u32, std.mem.countScalar(u8, source, '\n') + 2);
         @memset(by_line, 0);
         for (try functions.list(arena, &tree)) |function| {
+            const decided = try comptime_known.of(arena, &tree, function);
             var costs: std.ArrayList(Cost) = .empty;
-            _ = try explain(arena, &tree, function.node, &costs);
+            _ = try explain(arena, &tree, function.node, decided, &costs);
             for (costs.items) |cost| by_line[tree.tokenLocation(0, cost.token).line + 1] += cost.adds;
         }
         return by_line;
@@ -526,7 +529,7 @@ test "every example in docs/cognitive.md: its count, and each line's costs as it
         const tree = try testing.parse(arena, source);
         for (try testing.functions.list(arena, &tree), 0..) |function, i| {
             const want = try testing.said(sentence, function.name, i == 0, arena);
-            const got = try count(arena, &tree, function.node);
+            const got = try count(arena, &tree, function.node, try comptime_known.of(arena, &tree, function));
             if (got != want) std.debug.print("{s}: {d}, the document says {d}\n", .{ function.name, got, want });
             try std.testing.expectEqual(want, got);
         }
@@ -821,8 +824,9 @@ test "explain: each cost where it is, its depth, and why the free ones are free"
         \\}
     );
     const function = (try testing.functions.list(arena, &tree))[0];
+    const decided = try comptime_known.of(arena, &tree, function);
     var costs: std.ArrayList(Cost) = .empty;
-    try std.testing.expectEqual(14, try explain(arena, &tree, function.node, &costs));
+    try std.testing.expectEqual(14, try explain(arena, &tree, function.node, decided, &costs));
     var got: std.ArrayList(u8) = .empty;
     for (costs.items) |cost| {
         const loc = tree.tokenLocation(0, cost.token);

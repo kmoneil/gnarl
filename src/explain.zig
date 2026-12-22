@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 const cognitive = @import("cognitive.zig");
+const comptime_known = @import("comptime_known.zig");
 const comptime_tally = @import("comptime_tally.zig");
 const cyclomatic = @import("cyclomatic.zig");
 const formats = @import("formats.zig");
@@ -140,8 +141,8 @@ pub const TestCode = struct {
 
 /// The comptime tally of `function`, its places as lines and columns, its
 /// text in `arena`.
-fn tallyOf(arena: Allocator, scratch: Allocator, tree: *const Ast, index: LineIndex, function: functions.Function) Allocator.Error!@FieldType(Explanation, "comptime_tally") {
-    const t = try comptime_tally.of(scratch, tree, function);
+fn tallyOf(arena: Allocator, scratch: Allocator, tree: *const Ast, index: LineIndex, function: functions.Function, decided: comptime_known.Decided) Allocator.Error!@FieldType(Explanation, "comptime_tally") {
+    const t = try comptime_tally.of(scratch, tree, function, decided);
     const items = try arena.alloc(TallyItem, t.items.len);
     for (t.items, items) |item, *out| {
         const loc = index.ofToken(tree, item.token);
@@ -199,8 +200,8 @@ const LineIndex = select.LineIndex;
 
 /// The signature and each statement of `function`'s body, and what each
 /// adds. Allocated with `arena`; `scratch` is working memory.
-fn regionsOf(arena: Allocator, scratch: Allocator, tree: *const Ast, index: LineIndex, function: Ast.Node.Index) Allocator.Error![]const Region {
-    const facts: regions.Facts = try .of(scratch, tree, function);
+fn regionsOf(arena: Allocator, scratch: Allocator, tree: *const Ast, index: LineIndex, function: Ast.Node.Index, known: comptime_known.Decided) Allocator.Error![]const Region {
+    const facts: regions.Facts = try .of(scratch, tree, function, known);
     const raw = try regions.ofBody(scratch, tree, function, facts);
     const out = try arena.alloc(Region, raw.len);
     for (raw, out) |r, *o| o.* = .{
@@ -235,6 +236,8 @@ fn build(
     index: LineIndex,
     path: []const u8,
     function: functions.Function,
+    /// Its decisions made at compile time.
+    known: comptime_known.Decided,
     /// What makes it test code, as test_code.zig says; null when it is
     /// not.
     reason: ?test_code.Reason,
@@ -246,7 +249,7 @@ fn build(
     const class: Class = .forFunction(file_class, reason != null);
     const limits = classes.get(class);
     var raw_branches: std.ArrayList(cyclomatic.Branch) = .empty;
-    const cc = try cyclomatic.explain(scratch, tree, function.node, &raw_branches);
+    const cc = try cyclomatic.explain(scratch, tree, function.node, known, &raw_branches);
     const branches = try arena.alloc(Branch, raw_branches.items.len);
     for (raw_branches.items, branches) |b, *out| {
         const loc = index.ofToken(tree, b.token);
@@ -254,7 +257,7 @@ fn build(
     }
 
     var raw_costs: std.ArrayList(cognitive.Cost) = .empty;
-    const cog = try cognitive.explain(scratch, tree, function.node, &raw_costs);
+    const cog = try cognitive.explain(scratch, tree, function.node, known, &raw_costs);
     const costs = try arena.alloc(Cost, raw_costs.items.len);
     for (raw_costs.items, costs) |c, *out| {
         const loc = index.ofToken(tree, c.token);
@@ -263,7 +266,7 @@ fn build(
 
     var raw_chain: std.ArrayList(nesting.Level) = .empty;
     var raw_decided: std.ArrayList(nesting.Decision) = .empty;
-    const depth = try nesting.explain(scratch, tree, function.node, &raw_chain, &raw_decided);
+    const depth = try nesting.explain(scratch, tree, function.node, known, &raw_chain, &raw_decided);
     const chain = try arena.alloc(Level, raw_chain.items.len);
     for (raw_chain.items, chain) |l, *out| {
         const loc = index.ofToken(tree, l.token);
@@ -307,8 +310,8 @@ fn build(
             .returned = breakdown.returned,
         },
         .params = .{ .value = p.count, .weighted = p.weighted, .each = each },
-        .comptime_tally = try tallyOf(arena, scratch, tree, index, function),
-        .regions = try regionsOf(arena, scratch, tree, index, function.node),
+        .comptime_tally = try tallyOf(arena, scratch, tree, index, function, known),
+        .regions = try regionsOf(arena, scratch, tree, index, function.node, known),
     };
     var values: std.EnumArray(Metric, u32) = .initUndefined();
     for (std.enums.values(Metric)) |metric| values.set(metric, valueOf(e, metric));
@@ -395,6 +398,7 @@ pub const Search = struct {
     /// `Class.forFunction` gives it.
     pub fn file(s: *Search, arena: Allocator, scratch: Allocator, path: []const u8, tree: *const Ast, class: Class, classes: thresholds.Classes) Allocator.Error!void {
         const listed = try functions.list(scratch, tree);
+        var known: comptime_known.File = .{ .arena = scratch, .tree = tree };
         const r: Reading = .{
             .arena = arena,
             .scratch = scratch,
@@ -404,6 +408,7 @@ pub const Search = struct {
             .class = class,
             .classes = classes,
             .listed = listed,
+            .known = &known,
             .reasons = try test_code.judge(scratch, tree, listed),
         };
         for (s.selectors, s.found) |selector, *found| switch (selector) {
@@ -491,6 +496,7 @@ const Reading = struct {
     class: Class,
     classes: thresholds.Classes,
     listed: []const functions.Function,
+    known: *comptime_known.File,
     /// For each of `listed`, what makes it test code.
     reasons: []const ?test_code.Reason,
 
@@ -498,16 +504,17 @@ const Reading = struct {
         const reason = for (r.listed, r.reasons) |f, reason| {
             if (f.node == function.node) break reason;
         } else null;
-        var e = try build(r.arena, r.scratch, r.tree, r.index, r.path, function, reason, r.class, r.classes);
-        e.suggestions = try r.suggestions(function, e);
+        const known = try r.known.decided(function);
+        var e = try build(r.arena, r.scratch, r.tree, r.index, r.path, function, known, reason, r.class, r.classes);
+        e.suggestions = try r.suggestions(function, known, e);
         return e;
     }
 
     /// For a function over a limit, the best three ranges to lift out, each
     /// as a range of its lines would be explained.
-    fn suggestions(r: Reading, function: functions.Function, e: Explanation) Allocator.Error![]const Range {
+    fn suggestions(r: Reading, function: functions.Function, known: comptime_known.Decided, e: Explanation) Allocator.Error![]const Range {
         if (e.trips.len == 0) return &.{};
-        const found = try suggest.best(r.scratch, r.tree, function, .{ .cyclomatic = e.cyclomatic.value, .cognitive = e.cognitive.value, .lines = e.lines.value }, 3);
+        const found = try suggest.best(r.scratch, r.tree, function, known, .{ .cyclomatic = e.cyclomatic.value, .cognitive = e.cognitive.value, .lines = e.lines.value }, 3);
         const out = try r.arena.alloc(Range, found.len);
         for (found, out) |c, *o| o.* = try r.range(function, e, r.index.ofToken(r.tree, c.first).line, r.index.ofToken(r.tree, c.last).line);
         return out;
@@ -534,7 +541,7 @@ const Reading = struct {
     /// What lines `first_line` to `last_line` of `function`, explained as
     /// `e`, add, and about what moving them out would leave.
     fn range(r: Reading, function: functions.Function, e: Explanation, first_line: u32, last_line: u32) Allocator.Error!Range {
-        const facts: regions.Facts = try .of(r.scratch, r.tree, function.node);
+        const facts: regions.Facts = try .of(r.scratch, r.tree, function.node, try r.known.decided(function));
         const span = r.tokensOn(function, first_line, last_line);
         const sum: regions.Sum = if (span) |s| .of(facts, s[0], s[1]) else .{};
         var out: Range = .{
@@ -1907,7 +1914,7 @@ test "every golden fixture function: the explanation agrees with its golden row"
         try measure.file(arena, arena, entry.name, &tree, .normal, &rows);
         const index = try LineIndex.init(arena, tree.source);
         for (try functions.list(arena, &tree), rows.items) |function, row| {
-            const e = try build(arena, arena, &tree, index, entry.name, function, null, .normal, .defaults);
+            const e = try build(arena, arena, &tree, index, entry.name, function, try comptime_known.of(arena, &tree, function), null, .normal, .defaults);
             try std.testing.expectEqual(row.cyclomatic, e.cyclomatic.value);
             try std.testing.expectEqual(row.cognitive, e.cognitive.value);
             var cost: u32 = 0;
