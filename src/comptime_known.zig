@@ -21,7 +21,7 @@
 //! primitive (`u8`, `true`), a `comptime` parameter or one whose type is
 //! `type`, and a field of one; a local `const` set to what is known, an
 //! `if`'s or `catch`'s capture of what is known, a prong's of a `switch`
-//! with no label on what is known, a capture of an `inline
+//! on what is known that nothing continues to, a capture of an `inline
 //! for` over what is known, and the tag an `inline` prong captures; a
 //! declaration of a container the function is in, but a `var` or an
 //! `extern const`, whose value the linker gives; what a
@@ -208,13 +208,27 @@ fn ifWhy(known: *Known, full: Ast.full.If, context: ?Why) Allocator.Error!?Why {
 
 fn switchWhy(known: *Known, full: Ast.full.Switch) Allocator.Error!?Why {
     const tree = known.tree;
-    // A labeled switch is entered with its operand but goes on to the
-    // prong each `continue` to it names, at run time.
-    if (full.label_token == null and try known.isKnown(full.ast.condition)) return .known;
+    if (!continuedTo(tree, full) and try known.isKnown(full.ast.condition)) return .known;
     for (full.ast.cases) |case| {
         if (onlyCompileError(tree, tree.fullSwitchCase(case).?.ast.target_expr)) return .forced;
     }
     return null;
+}
+
+/// Whether a `continue` in the switch `full` goes to it: it is entered with
+/// its operand, but goes on to the prong each such `continue` names, at run
+/// time. A label only a `break` names makes it no different.
+fn continuedTo(tree: *const Ast, full: Ast.full.Switch) bool {
+    const label = full.label_token orelse return false;
+    const cases = full.ast.cases;
+    if (cases.len == 0) return false;
+    const last = tree.lastToken(cases[cases.len - 1]);
+    var t = tree.firstToken(cases[0]);
+    while (t + 2 <= last) : (t += 1) {
+        if (tree.tokenTag(t) != .keyword_continue or tree.tokenTag(t + 1) != .colon) continue;
+        if (std.mem.eql(u8, tree.tokenSlice(t + 2), tree.tokenSlice(label))) return true;
+    }
+    return false;
 }
 
 /// Whether `node` is a call of `@compileError`, or a block of nothing else.
@@ -682,9 +696,7 @@ const Collector = struct {
         if (tree.fullWhile(n)) |full| return c.payloads(full.payload_token, full.error_token, .{ .fixed = .runtime });
         if (tree.fullFor(n)) |full| return c.forCaptures(full);
         if (tree.fullSwitch(n)) |full| {
-            // A `continue` to a labeled switch gives it another operand, at
-            // run time.
-            const operand: Source = if (full.label_token == null) .{ .of = full.ast.condition } else .{ .fixed = .runtime };
+            const operand: Source = if (continuedTo(tree, full)) .{ .fixed = .runtime } else .{ .of = full.ast.condition };
             for (full.ast.cases) |case| try c.prongCaptures(tree.fullSwitchCase(case).?, operand);
             return;
         }
@@ -1021,7 +1033,7 @@ test "captures: an inline for over what is known, an if of what is known, an inl
     );
 }
 
-test "a prong's capture is known when its switch's operand is, but not in a labeled switch, which goes on to others" {
+test "a prong's capture is known when its switch's operand is, but not in a switch continued to, which goes on to others" {
     try expectDecided(
         \\fn f(comptime n: u8, comptime u: U, x: u8) void {
         \\    switch (n) {
@@ -1039,13 +1051,24 @@ test "a prong's capture is known when its switch's operand is, but not in a labe
         \\            if (payload > 0) continue :more .end;
         \\        },
         \\    }
+        \\    outer: for (xs) |y| {
+        \\        const w = out: switch (n) {
+        \\            0 => if (y == x) continue :outer else 1,
+        \\            else => |v| if (v > 3) break :out 2 else 3,
+        \\        };
+        \\        use(w);
+        \\    }
         \\}
     , "f",
         // An inline prong's tag is known in each copy of the prong,
-        // whatever operand came to it.
+        // whatever operand came to it. Nothing continues to `out`: its
+        // label is only for the break that gives its value, and the
+        // continue in it is the loop's.
         \\2:5 switch known
         \\4:21 if known
         \\13:13 if known
+        \\18:24 switch known
+        \\20:25 if known
         \\
     );
 }

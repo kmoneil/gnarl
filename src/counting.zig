@@ -23,7 +23,7 @@ pub const changes = [_]Version{
     // A decision made at compile time opens no nesting level.
     .{ .major = 0, .minor = 11, .patch = 0 },
     // An enum's integer is known at compile time by either of its names; a
-    // labeled switch's capture is not, nor an extern const. A first
+    // capture of a switch continued to is not, nor an extern const. A first
     // parameter that is a slice of the container is no self. A labeled
     // block that is what a defer does is no value.
     .{ .major = 0, .minor = 13, .patch = 0 },
