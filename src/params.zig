@@ -88,11 +88,16 @@ fn text(tree: *const Ast, node: Node.Index) []const u8 {
 }
 
 /// Whether `type_expr`, the first parameter's type, is the container the
-/// function is declared in.
+/// function is declared in, or a `*` or `?` of it. A slice of it, or a
+/// `[*]`, is a list of them: input, not the one the function is of.
 fn isSelf(tree: *const Ast, type_expr: Node.Index, function: functions.Function) bool {
     var base = type_expr;
     while (true) switch (tree.nodeTag(base)) {
-        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => base = tree.fullPtrType(base).?.ast.child_type,
+        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+            const pointer = tree.fullPtrType(base).?;
+            if (pointer.size != .one) return false;
+            base = pointer.ast.child_type;
+        },
         .optional_type => base = tree.nodeData(base).node,
         else => break,
     };
@@ -233,6 +238,33 @@ test "a leading self is left out, however the container is named" {
         \\S.other 1 1
         \\fileMethod 1 1
         \\free 1 1
+        \\
+    );
+}
+
+test "a slice of the container, or a pointer to many, is a parameter: a list, not self" {
+    try expectCounts(
+        \\const S = struct {
+        \\    fn one(s: *S) void {}
+        \\    fn aligned(s: *align(16) const S) void {}
+        \\    fn slice(all: []const S) void {}
+        \\    fn many(all: [*]S) void {}
+        \\    fn ended(all: [*:end]const S) void {}
+        \\    fn c(all: [*c]S) void {}
+        \\    fn ofPointers(all: []const *S) void {}
+        \\    fn toSlice(all: *[]S) void {}
+        \\    fn maybe(all: ?[]const @This()) void {}
+        \\};
+    ,
+        \\S.one 0 0
+        \\S.aligned 0 0
+        \\S.slice 1 1
+        \\S.many 1 1
+        \\S.ended 1 1
+        \\S.c 1 1
+        \\S.ofPointers 1 1
+        \\S.toSlice 1 1
+        \\S.maybe 1 1
         \\
     );
 }
