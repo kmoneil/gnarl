@@ -23,7 +23,7 @@ pub const changes = [_]Version{
     // A decision made at compile time opens no nesting level.
     .{ .major = 0, .minor = 11, .patch = 0 },
     // An enum's integer is known at compile time by either of its names; a
-    // labeled switch's capture is not.
+    // labeled switch's capture is not, nor an extern const.
     .{ .major = 0, .minor = 13, .patch = 0 },
 };
 
@@ -35,7 +35,7 @@ pub const changes = [_]Version{
 pub const golden: Golden = .{
     .release = .{ .major = 0, .minor = 13, .patch = 0 },
     .fixtures = "fe4d39cf6952ad1b",
-    .tables = "d861b03540cec52f",
+    .tables = "ae9d5ff34f18aeb0",
 };
 
 pub const Golden = struct {

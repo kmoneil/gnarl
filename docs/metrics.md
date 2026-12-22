@@ -40,7 +40,8 @@ that is only `@compileError`; and an `if`, `switch`, `orelse` or `catch`
 on what is known, or an `and` or `or` with a side known. Known, from the
 source alone: a literal, a type, a `comptime` or `type` parameter and
 its fields, a local `const` of what is known, an `inline for`'s capture
-of it and an `inline` prong's tag, a container's `const` (not a `var`),
+of it and an `inline` prong's tag, a container's `const` (not a `var`,
+nor an `extern const`),
 `@import("builtin")`, the reflection builtins (`@typeInfo`, `@sizeOf`,
 `@hasDecl`), a comparison with a type, and operators of what is known.
 Not known: a call, and what else is read through another file's
