@@ -90,31 +90,51 @@ const Scan = struct {
                 try s.declare(t, if (param.type_expr) |e| text(tree, e) else "anytype", .param);
             }
         }
+        var captured: std.ArrayList(Ast.TokenIndex) = .empty;
         var stack: std.ArrayList(Node.Index) = .empty;
         try children.append(s.arena, tree, function.node, &stack);
-        while (stack.pop()) |node| switch (tree.nodeTag(node)) {
-            .fn_decl, .test_decl => {},
-            .simple_var_decl, .local_var_decl, .aligned_var_decl => {
-                const decl = tree.fullVarDecl(node).?;
-                try s.declare(decl.ast.mut_token + 1, if (decl.ast.type_node.unwrap()) |t| text(tree, t) else "", .local);
-                try children.append(s.arena, tree, node, &stack);
-            },
-            else => try children.append(s.arena, tree, node, &stack),
-        };
-        try s.captures(function.node);
+        while (stack.pop()) |node| {
+            switch (tree.nodeTag(node)) {
+                .fn_decl, .test_decl => continue,
+                .simple_var_decl, .local_var_decl, .aligned_var_decl => {
+                    const decl = tree.fullVarDecl(node).?;
+                    try s.declare(decl.ast.mut_token + 1, if (decl.ast.type_node.unwrap()) |t| text(tree, t) else "", .local);
+                },
+                else => try s.captures(node, &captured),
+            }
+            try children.append(s.arena, tree, node, &stack);
+        }
+        // Of two with one name, what is declared last is kept.
+        std.mem.sort(Ast.TokenIndex, captured.items, {}, std.sort.asc(Ast.TokenIndex));
+        for (captured.items) |t| try s.declare(t, "", .capture);
     }
 
-    /// Each name between the bars of a capture: `|x|`, `|*x, i|`, after
-    /// a condition, a `catch`, an `else` or a prong's `=>`.
-    fn captures(s: *Scan, function: Node.Index) Allocator.Error!void {
+    /// Appends each name `node` captures: those of an `if` or a loop and
+    /// of its `else`, a prong's, a `catch`'s.
+    fn captures(s: *Scan, node: Node.Index, out: *std.ArrayList(Ast.TokenIndex)) Allocator.Error!void {
         const tree = s.tree;
-        var t = tree.firstToken(function);
-        while (t < tree.lastToken(function)) : (t += 1) {
-            if (tree.tokenTag(t) != .pipe or !opensCapture(tree.tokenTag(t - 1))) continue;
-            t += 1;
-            while (t < tree.lastToken(function) and tree.tokenTag(t) != .pipe) : (t += 1) {
-                if (tree.tokenTag(t) == .identifier) try s.declare(t, "", .capture);
-            }
+        if (tree.fullIf(node)) |full| {
+            try s.capturesFrom(full.payload_token, out);
+            try s.capturesFrom(full.error_token, out);
+        } else if (tree.fullWhile(node)) |full| {
+            try s.capturesFrom(full.payload_token, out);
+            try s.capturesFrom(full.error_token, out);
+        } else if (tree.fullFor(node)) |full| {
+            try s.capturesFrom(full.payload_token, out);
+        } else if (tree.fullSwitchCase(node)) |full| {
+            try s.capturesFrom(full.payload_token, out);
+        } else if (tree.nodeTag(node) == .@"catch") {
+            const keyword = tree.nodeMainToken(node);
+            if (tree.tokenTag(keyword + 1) == .pipe) try s.capturesFrom(keyword + 2, out);
+        }
+    }
+
+    /// Appends each name from `first`, the token after a capture's `|`, to
+    /// its closing one: `x|`, `*x, i|`.
+    fn capturesFrom(s: *Scan, first: ?Ast.TokenIndex, out: *std.ArrayList(Ast.TokenIndex)) Allocator.Error!void {
+        var t = first orelse return;
+        while (s.tree.tokenTag(t) != .pipe) : (t += 1) {
+            if (s.tree.tokenTag(t) == .identifier) try out.append(s.arena, t);
         }
     }
 
@@ -211,14 +231,6 @@ pub fn isContext(type_text: []const u8) bool {
     return std.mem.endsWith(u8, type_text, "Allocator") or std.mem.eql(u8, type_text, "Io") or std.mem.endsWith(u8, type_text, ".Io");
 }
 
-/// Whether a `|` after a token so tagged opens a capture.
-fn opensCapture(before: std.zig.Token.Tag) bool {
-    return switch (before) {
-        .r_paren, .keyword_catch, .keyword_else, .equal_angle_bracket_right => true,
-        else => false,
-    };
-}
-
 /// The source of `node`, first token to last.
 fn text(tree: *const Ast, node: Node.Index) []const u8 {
     const last = tree.lastToken(node);
@@ -273,6 +285,54 @@ test "a prong lifted out: what it reads it takes, what it assigns and is read af
         \\gives any (assigned in the lines)
         \\
     );
+}
+
+test "a bitwise or is no capture, whatever is before it" {
+    const needs =
+        \\needs xs: []const u8
+        \\needs limit: usize
+        \\needs total: usize
+        \\gives total (assigned in the lines)
+        \\
+    ;
+    const head =
+        \\fn mix(hi: u8, lo: u8, xs: []const u8, limit: usize) usize {
+        \\    var total: usize = 0;
+        \\
+    ;
+    const tail =
+        \\
+        \\    total += word;
+        \\    for (xs) |x| {
+        \\        if (x > limit) continue;
+        \\        total += x;
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    try expectFlow(head ++ "    const word = lo | (@as(u16, hi) << 8);" ++ tail, 5, 8, needs);
+    try expectFlow(head ++ "    const word = (@as(u16, hi) << 8) | lo;" ++ tail, 5, 8, needs);
+}
+
+test "every capture is a declaration: an if's and a while's, their else's, a for's, a prong's and a catch's" {
+    const source =
+        \\fn f(e: E!u8, it: *It, xs: []u8, u: U) void {
+        \\    if (e) |b| while (it.next()) |d| for (xs, 0..) |*h, i| switch (u) {
+        \\        .p => |j| {
+        \\            use(j);
+        \\        },
+        \\        inline else => |k, tag| {
+        \\            use(b, d, h, i, k, tag);
+        \\        },
+        \\    };
+        \\    if (e) |_| {} else |c| while (it.next()) |_| {} else |g| e catch |m| {
+        \\        use(c, g, m);
+        \\    };
+        \\}
+    ;
+    try expectFlow(source, 4, 4, "needs j\n");
+    try expectFlow(source, 7, 7, "needs b\nneeds d\nneeds h\nneeds i\nneeds k\nneeds tag\n");
+    try expectFlow(source, 11, 11, "needs c\nneeds g\nneeds m\n");
 }
 
 test "a capture in the lines is not given back, though a sibling's of its name is read after" {
