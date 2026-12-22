@@ -22,6 +22,8 @@ pub const changes = [_]Version{
     .{ .major = 0, .minor = 10, .patch = 0 },
     // A decision made at compile time opens no nesting level.
     .{ .major = 0, .minor = 11, .patch = 0 },
+    // An enum's integer is known at compile time by either of its names.
+    .{ .major = 0, .minor = 13, .patch = 0 },
 };
 
 /// The golden fixtures (test/golden/*.zig) and their tables (*.txt) as
@@ -30,9 +32,9 @@ pub const changes = [_]Version{
 /// golden.zig fails until the release that goes out in joins `changes`
 /// and this names it; the test's message gives the hashes to set.
 pub const golden: Golden = .{
-    .release = .{ .major = 0, .minor = 11, .patch = 0 },
+    .release = .{ .major = 0, .minor = 13, .patch = 0 },
     .fixtures = "fe4d39cf6952ad1b",
-    .tables = "2686df4deea49bc4",
+    .tables = "31ca3400357153f1",
 };
 
 pub const Golden = struct {

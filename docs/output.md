@@ -186,8 +186,9 @@ the columns `path`, `line`, `end_line`, `column`, `name`, `kind`,
   - `comptime_tally`: what of the function runs at compile time, as far
     as its source shows:
     - `items`: each `comptime` block or expression, `inline` loop or
-      prong, reflection builtin (`@typeInfo`, `@Type`, `@hasDecl`,
-      `@hasField`, `@FieldType`), comptime or anytype parameter, and
+      prong, reflection builtin (`@typeInfo`, `@hasDecl`, `@hasField`,
+      `@FieldType`, and those that make a type, as `@Struct` and `@Int`
+      do), comptime or anytype parameter, and
       decision made at compile time outside comptime code (`comptime
       if`, `comptime switch`, `comptime and`), or anywhere for a
       compile-time assertion:

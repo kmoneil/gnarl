@@ -1,5 +1,5 @@
 8 byOldName cyclomatic=2 cognitive=4 lines=5 nesting=1 params=2 weighted=2 class=normal
-15 byNewName cyclomatic=5 cognitive=4 lines=5 nesting=1 params=2 weighted=2 class=normal
+15 byNewName cyclomatic=2 cognitive=4 lines=5 nesting=1 params=2 weighted=2 class=normal
 24 labeled cyclomatic=2 cognitive=3 lines=4 nesting=1 params=1 weighted=1 class=normal
 31 unlabeled cyclomatic=1 cognitive=2 lines=4 nesting=0 params=1 weighted=1 class=normal
 42 readsLinked cyclomatic=1 cognitive=1 lines=2 nesting=0 params=0 weighted=0 class=normal
