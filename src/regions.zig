@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const cognitive = @import("cognitive.zig");
+const comptime_known = @import("comptime_known.zig");
 const cyclomatic = @import("cyclomatic.zig");
 const lines = @import("lines.zig");
 const nesting = @import("nesting.zig");
@@ -27,15 +28,16 @@ pub const Facts = struct {
     lines: []const Ast.TokenIndex,
     levels: []const nesting.Level,
 
-    pub fn of(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!Facts {
+    /// `decided` is the decisions of `function` made at compile time.
+    pub fn of(arena: Allocator, tree: *const Ast, function: Node.Index, decided: comptime_known.Decided) Allocator.Error!Facts {
         var branches: std.ArrayList(cyclomatic.Branch) = .empty;
-        _ = try cyclomatic.explain(arena, tree, function, &branches);
+        _ = try cyclomatic.explain(arena, tree, function, decided, &branches);
         var costs: std.ArrayList(cognitive.Cost) = .empty;
-        _ = try cognitive.explain(arena, tree, function, &costs);
+        _ = try cognitive.explain(arena, tree, function, decided, &costs);
         var firsts: std.ArrayList(Ast.TokenIndex) = .empty;
         _ = try lines.firsts(arena, tree, function, &firsts);
         var opened: std.ArrayList(nesting.Level) = .empty;
-        _ = try nesting.levels(arena, tree, function, &opened);
+        _ = try nesting.levels(arena, tree, function, decided, &opened);
         return .{ .branches = branches.items, .costs = costs.items, .lines = firsts.items, .levels = opened.items };
     }
 };
@@ -447,7 +449,8 @@ test "a body's regions add up to the function's totals" {
         \\}
     );
     const function = (try testing.functions.list(arena, &tree))[0];
-    const facts: Facts = try .of(arena, &tree, function.node);
+    const decided = try comptime_known.of(arena, &tree, function);
+    const facts: Facts = try .of(arena, &tree, function.node, decided);
     const regions = try ofBody(arena, &tree, function.node, facts);
     // The signature, then five statements, two of them on one line; the
     // for, holding 5 of the 6 cognitive, opened into its head and its if.
@@ -462,10 +465,10 @@ test "a body's regions add up to the function's totals" {
         n += r.sum.lines;
         deepest = @max(deepest, r.sum.nesting);
     }
-    try std.testing.expectEqual(try cyclomatic.count(arena, &tree, function.node), cc);
-    try std.testing.expectEqual(try cognitive.count(arena, &tree, function.node), cog);
+    try std.testing.expectEqual(try cyclomatic.count(arena, &tree, function.node, decided), cc);
+    try std.testing.expectEqual(try cognitive.count(arena, &tree, function.node, decided), cog);
     try std.testing.expectEqual(try lines.count(arena, &tree, function.node), n);
-    try std.testing.expectEqual(try nesting.depth(arena, &tree, function.node), deepest);
+    try std.testing.expectEqual(try nesting.depth(arena, &tree, function.node, decided), deepest);
     // The for's head: the for 1, its line, its level. Its if: if and and,
     // the if one level in 2, and 1, the return in the loop 1; for > if.
     try std.testing.expectEqual(Sum{ .cyclomatic = 1, .cognitive = 1, .depth = 0, .lines = 1, .nesting = 1, .structures = 1, .base = 0 }, regions[3].sum);
@@ -497,7 +500,8 @@ test "a statement that alone adds is opened, its parts a level in; the sums stil
         \\}
     );
     const function = (try testing.functions.list(arena, &tree))[0];
-    const facts: Facts = try .of(arena, &tree, function.node);
+    const decided = try comptime_known.of(arena, &tree, function);
+    const facts: Facts = try .of(arena, &tree, function.node, decided);
     const regions = try ofBody(arena, &tree, function.node, facts);
     var got: std.ArrayList(u8) = .empty;
     var cc: u32 = 1;
@@ -509,8 +513,8 @@ test "a statement that alone adds is opened, its parts a level in; the sums stil
         n += r.sum.lines;
         try got.print(arena, "{d} {d}-{d} +{d} +{d}\n", .{ r.level, tree.tokenLocation(0, r.first).line + 1, tree.tokenLocation(0, r.last).line + 1, r.sum.cyclomatic, r.sum.cognitive });
     }
-    try std.testing.expectEqual(try cyclomatic.count(arena, &tree, function.node), cc);
-    try std.testing.expectEqual(try cognitive.count(arena, &tree, function.node), cog);
+    try std.testing.expectEqual(try cyclomatic.count(arena, &tree, function.node, decided), cc);
+    try std.testing.expectEqual(try cognitive.count(arena, &tree, function.node, decided), cog);
     try std.testing.expectEqual(try lines.count(arena, &tree, function.node), n);
     // The signature, n, then the switch's head (the switch 1) and its
     // prongs, each with its own cyclomatic 1: 0 (for 2, if 3; the labeled

@@ -34,6 +34,7 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const comptime_known = @import("comptime_known.zig");
+const Decided = comptime_known.Decided;
 
 /// A node still to visit.
 const Item = struct {
@@ -79,17 +80,18 @@ const Frame = struct {
     parent: u32,
 };
 
-/// The nesting depth of `function`, a `fn_decl` or `test_decl`. The working
-/// memory is allocated with `arena`.
-pub fn depth(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!u32 {
-    var w: Walk = .{ .arena = arena, .tree = tree };
+/// The nesting depth of `function`, a `fn_decl` or `test_decl`. `decided` is
+/// its decisions made at compile time. The working memory is allocated with
+/// `arena`.
+pub fn depth(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided) Allocator.Error!u32 {
+    var w: Walk = .{ .arena = arena, .tree = tree, .decided = decided };
     return w.run(function);
 }
 
 /// Every construct in `function` that opens a level, appended to `out` in
 /// no particular order; returns the depth, as `depth` gives it.
-pub fn levels(arena: Allocator, tree: *const Ast, function: Node.Index, out: *std.ArrayList(Level)) Allocator.Error!u32 {
-    var w: Walk = .{ .arena = arena, .tree = tree };
+pub fn levels(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided, out: *std.ArrayList(Level)) Allocator.Error!u32 {
+    var w: Walk = .{ .arena = arena, .tree = tree, .decided = decided };
     const deepest = try w.run(function);
     for (w.frames.items[1..]) |frame| try out.append(arena, frame.level);
     return deepest;
@@ -97,23 +99,24 @@ pub fn levels(arena: Allocator, tree: *const Ast, function: Node.Index, out: *st
 
 /// The depth of `function`, as `depth` gives it, with the constructs that
 /// reach it appended to `chain`, outermost first, and the decisions made
-/// at compile time that open no level appended to `decided`, in source
+/// at compile time that open no level appended to `unopened`, in source
 /// order. Allocated with `arena`.
 pub fn explain(
     arena: Allocator,
     tree: *const Ast,
     function: Node.Index,
+    decided: Decided,
     chain: *std.ArrayList(Level),
-    decided: *std.ArrayList(Decision),
+    unopened: *std.ArrayList(Decision),
 ) Allocator.Error!u32 {
-    var w: Walk = .{ .arena = arena, .tree = tree, .decisions = decided };
-    const first_decision = decided.items.len;
+    var w: Walk = .{ .arena = arena, .tree = tree, .decided = decided, .decisions = unopened };
+    const first_decision = unopened.items.len;
     const deepest = try w.run(function);
     const first = chain.items.len;
     var f = w.deepest_frame;
     while (f != 0) : (f = w.frames.items[f].parent) try chain.append(arena, w.frames.items[f].level);
     std.mem.reverse(Level, chain.items[first..]);
-    std.mem.sort(Decision, decided.items[first_decision..], {}, earlier);
+    std.mem.sort(Decision, unopened.items[first_decision..], {}, earlier);
     return deepest;
 }
 
@@ -130,13 +133,12 @@ const Walk = struct {
     deepest: u32 = 0,
     deepest_frame: u32 = 0,
     /// Which decisions are made at compile time.
-    decided: comptime_known.Decided = .{},
+    decided: Decided,
     /// Where to append each decision that opens no level for being made
     /// at compile time; null when no one asks.
     decisions: ?*std.ArrayList(Decision) = null,
 
     fn run(w: *Walk, function: Node.Index) Allocator.Error!u32 {
-        w.decided = try comptime_known.of(w.arena, w.tree, function);
         try w.frames.append(w.arena, .{ .level = .{ .token = 0, .construct = "", .level = 0 }, .parent = 0 });
         // The body alone: a struct in the signature, as a return or a
         // parameter's type, is no level of the code.
@@ -340,12 +342,13 @@ fn expectDepths(source: [:0]const u8, expected: []const u8) !void {
 
     var got: std.ArrayList(u8) = .empty;
     for (try functions.list(arena, &tree)) |function| {
-        const d = try depth(arena, &tree, function.node);
+        const known = try comptime_known.of(arena, &tree, function);
+        const d = try depth(arena, &tree, function.node, known);
         try got.print(arena, "{s} {d}\n", .{ function.name, d });
         // The explanation is a chain from level 1 to the depth.
         var chain: std.ArrayList(Level) = .empty;
         var decided: std.ArrayList(Decision) = .empty;
-        try std.testing.expectEqual(d, try explain(arena, &tree, function.node, &chain, &decided));
+        try std.testing.expectEqual(d, try explain(arena, &tree, function.node, known, &chain, &decided));
         try std.testing.expectEqual(d, chain.items.len);
         for (chain.items, 1..) |level, n| try std.testing.expectEqual(n, level.level);
     }
@@ -378,7 +381,8 @@ test "explain: the deepest chain, outermost first, as each construct is written"
     const arena = arena_state.allocator();
     var chain: std.ArrayList(Level) = .empty;
     var decided: std.ArrayList(Decision) = .empty;
-    try std.testing.expectEqual(4, try explain(arena, &tree, (try functions.list(arena, &tree))[0].node, &chain, &decided));
+    const function = (try functions.list(arena, &tree))[0];
+    try std.testing.expectEqual(4, try explain(arena, &tree, function.node, try comptime_known.of(arena, &tree, function), &chain, &decided));
     try std.testing.expectEqual(0, decided.items.len);
     var got: std.ArrayList(u8) = .empty;
     for (chain.items) |level| {
@@ -766,7 +770,8 @@ test "explain: each decision made at compile time, in source order, as written" 
     const arena = arena_state.allocator();
     var chain: std.ArrayList(Level) = .empty;
     var decided: std.ArrayList(Decision) = .empty;
-    try std.testing.expectEqual(1, try explain(arena, &tree, (try functions.list(arena, &tree))[0].node, &chain, &decided));
+    const function = (try functions.list(arena, &tree))[0];
+    try std.testing.expectEqual(1, try explain(arena, &tree, function.node, try comptime_known.of(arena, &tree, function), &chain, &decided));
     var got: std.ArrayList(u8) = .empty;
     for (chain.items) |level| {
         const loc = tree.tokenLocation(0, level.token);

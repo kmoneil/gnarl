@@ -48,8 +48,9 @@ pub const Tally = struct {
 
 const reflection = [_][]const u8{ "@typeInfo", "@hasDecl", "@hasField", "@FieldType" } ++ comptime_known.type_makers;
 
-/// The tally of `function`. Allocated with `arena`.
-pub fn of(arena: Allocator, tree: *const Ast, function: functions.Function) Allocator.Error!Tally {
+/// The tally of `function`, whose decisions made at compile time are
+/// `decided`. Allocated with `arena`.
+pub fn of(arena: Allocator, tree: *const Ast, function: functions.Function, decided: comptime_known.Decided) Allocator.Error!Tally {
     var items: std.ArrayList(Item) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
     var returns_type = false;
@@ -62,7 +63,7 @@ pub fn of(arena: Allocator, tree: *const Ast, function: functions.Function) Allo
         if (inferredErrorSet(tree, proto)) try unknown.insert(arena, 0, "the members of its inferred error set");
     }
     try body(arena, tree, function.node, &items);
-    try decisions(arena, tree, function.node, &items);
+    try decisions(arena, tree, decided, &items);
     std.mem.sort(Item, items.items, {}, before);
     return .{ .items = items.items, .returns_type = returns_type, .unknown = unknown.items };
 }
@@ -101,12 +102,11 @@ fn body(arena: Allocator, tree: *const Ast, function: Node.Index, items: *std.Ar
     }
 }
 
-/// Appends each decision decided at compile time by what it decides on or
+/// Appends each decision of `decided` made at compile time by what it decides on or
 /// by its `@compileError`: `comptime if`, `comptime and`. One in comptime
 /// code is not listed again, as its `comptime`, or the type the function
 /// returns, says it; but an assertion is, as it is one wherever it is.
-fn decisions(arena: Allocator, tree: *const Ast, function: Node.Index, items: *std.ArrayList(Item)) Allocator.Error!void {
-    const decided = try comptime_known.of(arena, tree, function);
+fn decisions(arena: Allocator, tree: *const Ast, decided: comptime_known.Decided, items: *std.ArrayList(Item)) Allocator.Error!void {
     var it = decided.whys.iterator();
     while (it.next()) |entry| {
         switch (tree.nodeTag(entry.key_ptr.*)) {
@@ -204,7 +204,7 @@ test "the tally: each construct where it is, and what the source cannot show" {
     try std.testing.expectEqual(0, tree.errors.len);
     var got: std.ArrayList(u8) = .empty;
     for (try functions.list(arena, &tree)) |function| {
-        const t = try of(arena, &tree, function);
+        const t = try of(arena, &tree, function, try comptime_known.of(arena, &tree, function));
         try got.print(arena, "{s}{s}\n", .{ function.name, if (t.returns_type) ", returns a type" else "" });
         for (t.items) |item| {
             const loc = tree.tokenLocation(0, item.token);

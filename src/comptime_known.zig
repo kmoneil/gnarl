@@ -40,6 +40,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
+const functions = @import("functions.zig");
 
 /// Why a decision is made at compile time.
 pub const Why = enum {
@@ -95,10 +96,74 @@ pub const Decided = struct {
     }
 };
 
-/// The decisions of `function`, a `fn_decl` or `test_decl`, made at compile
-/// time. Allocated with `arena`.
-pub fn of(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!Decided {
-    var known: Known = .{ .arena = arena, .tree = tree, .function = function };
+/// The decisions of `function` alone made at compile time. For each
+/// function of a file, ask one `File`.
+pub fn of(arena: Allocator, tree: *const Ast, function: functions.Function) Allocator.Error!Decided {
+    var file: File = .{ .arena = arena, .tree = tree };
+    return file.decided(function);
+}
+
+/// What a file's functions are asked about in common: the names each of its
+/// containers declares, and those each function around another binds. Each
+/// is read once, when first asked for, however many functions ask.
+pub const File = struct {
+    arena: Allocator,
+    tree: *const Ast,
+    containers: std.AutoHashMapUnmanaged(Node.Index, Members) = .empty,
+    bound: std.AutoHashMapUnmanaged(Node.Index, Bindings) = .empty,
+
+    /// The decisions of `function` made at compile time. Allocated with
+    /// the file's arena.
+    pub fn decided(file: *File, function: functions.Function) Allocator.Error!Decided {
+        return decisionsOf(file, function);
+    }
+
+    /// What the container `c` has by name.
+    fn members(file: *File, c: Node.Index) Allocator.Error!Members {
+        const entry = try file.containers.getOrPut(file.arena, c);
+        if (!entry.found_existing) entry.value_ptr.* = try .of(file.arena, file.tree, c);
+        return entry.value_ptr.*;
+    }
+
+    /// Whether `function`, one around another, binds `name`.
+    fn binds(file: *File, function: Node.Index, name: []const u8) Allocator.Error!bool {
+        const entry = try file.bound.getOrPut(file.arena, function);
+        if (!entry.found_existing) entry.value_ptr.* = try collect(file.arena, file.tree, function);
+        return entry.value_ptr.contains(name);
+    }
+};
+
+/// A container's members by name.
+const Members = struct {
+    /// Each `const`, `var` and function.
+    declared: std.StringHashMapUnmanaged(Node.Index) = .empty,
+    /// Each field: an enum's or a union's tag among them.
+    fields: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn of(arena: Allocator, tree: *const Ast, c: Node.Index) Allocator.Error!Members {
+        var m: Members = .{};
+        var buffer: [2]Node.Index = undefined;
+        const nodes = if (c == .root) tree.rootDecls() else tree.fullContainerDecl(&buffer, c).?.ast.members;
+        for (nodes) |node| {
+            if (declaredName(tree, node)) |token| {
+                const entry = try m.declared.getOrPut(arena, tree.tokenSlice(token));
+                if (!entry.found_existing) entry.value_ptr.* = node;
+            } else if (tree.fullContainerField(node)) |f| {
+                try m.fields.put(arena, tree.tokenSlice(f.ast.main_token), {});
+            }
+        }
+        return m;
+    }
+};
+
+/// The names a function binds, each name's bindings in source order.
+const Bindings = std.StringHashMapUnmanaged(std.ArrayList(Binding));
+
+fn decisionsOf(file: *File, f: functions.Function) Allocator.Error!Decided {
+    const arena = file.arena;
+    const tree = file.tree;
+    const function = f.node;
+    var known: Known = .{ .file = file, .arena = arena, .tree = tree, .function = f };
     var d: Decided = .{};
     const Item = struct { node: Node.Index, context: ?Why };
     var stack: std.ArrayList(Item) = .empty;
@@ -365,18 +430,13 @@ const max_depth = 64;
 /// What is known at compile time in one function, worked out as it is
 /// asked for.
 const Known = struct {
+    file: *File,
+    /// The file's.
     arena: Allocator,
     tree: *const Ast,
-    function: Node.Index,
-    /// The names the function binds, each name's in source order; null
-    /// until first needed.
-    bindings: ?std.StringHashMapUnmanaged(std.ArrayList(Binding)) = null,
-    /// The containers the function is in, the file first; null until first
-    /// needed.
-    containers: ?[]const Node.Index = null,
-    /// The functions and test blocks the function is declared inside, set
-    /// with `containers`.
-    around: []const Node.Index = &.{},
+    function: functions.Function,
+    /// The names the function binds; null until first needed.
+    bindings: ?Bindings = null,
     /// Names the function does not bind, as what they are known to be.
     outer: std.StringHashMapUnmanaged(Kind) = .empty,
     /// Each container's `const` read, as what it is known to be: one read
@@ -458,10 +518,7 @@ const Known = struct {
                 std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(params[0])), "\"builtin\"")) return .value;
             return .namespace;
         }
-        if (std.mem.eql(u8, name, "@This")) {
-            const chain = try k.enclosing();
-            return .{ .container = chain[chain.len - 1] };
-        }
+        if (std.mem.eql(u8, name, "@This")) return .{ .container = k.function.container };
         if (isOneOf(name, &type_builtins)) return .type;
         if (isOneOf(name, &always_known)) return .value;
         if (isOneOf(name, &known_of_known)) return k.allKnown(params, depth);
@@ -504,11 +561,10 @@ const Known = struct {
         }
         if (k.outer.get(name)) |kind| return kind;
         try k.outer.put(k.arena, name, .runtime);
-        const chain = try k.enclosing();
-        var i = chain.len;
-        const kind: Kind = while (i > 0) {
-            i -= 1;
-            if (try k.declared(chain[i], name, depth)) |found| break found;
+        var at: ?*const functions.Around = k.function.around;
+        const kind: Kind = while (at) |a| : (at = a.out) {
+            if (isFunction(k.tree, a.node)) continue;
+            if (try k.declared(a.node, name, depth)) |found| break found;
         } else try k.boundAround(name);
         try k.outer.put(k.arena, name, kind);
         return kind;
@@ -518,8 +574,9 @@ const Known = struct {
     /// from here only then; not known when nothing does, as of a name that
     /// is declared nowhere in the file.
     fn boundAround(k: *Known, name: []const u8) Allocator.Error!Kind {
-        for (k.around) |f| {
-            if ((try collect(k.arena, k.tree, f)).contains(name)) return .value;
+        var at: ?*const functions.Around = k.function.around;
+        while (at) |a| : (at = a.out) {
+            if (isFunction(k.tree, a.node) and try k.file.binds(a.node, name)) return .value;
         }
         return .runtime;
     }
@@ -528,12 +585,7 @@ const Known = struct {
     /// of that name, or a field (an enum's or a union's tag).
     fn member(k: *Known, c: Node.Index, name: []const u8, depth: u32) Allocator.Error!Kind {
         if (try k.declared(c, name, depth)) |kind| return kind;
-        var buffer: [2]Node.Index = undefined;
-        for (k.members(c, &buffer)) |m| {
-            const f = k.tree.fullContainerField(m) orelse continue;
-            if (std.mem.eql(u8, k.tree.tokenSlice(f.ast.main_token), name)) return .value;
-        }
-        return .runtime;
+        return if ((try k.file.members(c)).fields.contains(name)) .value else .runtime;
     }
 
     /// What `c` declares by `name`, if it does: a `var` is not known, nor a
@@ -541,87 +593,45 @@ const Known = struct {
     /// `const` and a function are.
     fn declared(k: *Known, c: Node.Index, name: []const u8, depth: u32) Allocator.Error!?Kind {
         const tree = k.tree;
-        var buffer: [2]Node.Index = undefined;
-        for (k.members(c, &buffer)) |m| {
-            const declares = declaredName(tree, m) orelse continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(declares), name)) continue;
-            // A function.
-            const decl = tree.fullVarDecl(m) orelse return .value;
-            if (tree.tokenTag(decl.ast.mut_token) == .keyword_var) return .runtime;
-            const init = decl.ast.init_node.unwrap() orelse return .runtime;
-            if (k.consts.get(m)) |kind| return kind;
-            // In a cycle, which Zig would refuse, it is a `const` still.
-            try k.consts.put(k.arena, m, .namespace);
-            const kind = try k.declaredConst(c, init, depth);
-            try k.consts.put(k.arena, m, kind);
-            return kind;
-        }
-        return null;
+        const m = (try k.file.members(c)).declared.get(name) orelse return null;
+        // A function.
+        const decl = tree.fullVarDecl(m) orelse return .value;
+        if (tree.tokenTag(decl.ast.mut_token) == .keyword_var) return .runtime;
+        const init = decl.ast.init_node.unwrap() orelse return .runtime;
+        if (k.consts.get(m)) |kind| return kind;
+        // In a cycle, which Zig would refuse, it is a `const` still.
+        try k.consts.put(k.arena, m, .namespace);
+        const kind = try k.declaredConst(c, init, depth);
+        try k.consts.put(k.arena, m, kind);
+        return kind;
     }
 
     /// What a container's `const` set to `init` is. Its value is known, as
     /// any container's `const` is; what is read through it may not be.
     fn declaredConst(k: *Known, c: Node.Index, init: Node.Index, depth: u32) Allocator.Error!Kind {
-        const tree = k.tree;
-        switch (tree.nodeTag(init)) {
-            .address_of => return .pointer,
-            .builtin_call_two, .builtin_call_two_comma => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(init)), "@This")) return .{ .container = c },
-            else => {},
-        }
+        if (k.tree.nodeTag(init) == .address_of) return .pointer;
+        if (functions.isThis(k.tree, init)) return .{ .container = c };
         return switch (try k.kindOf(init, depth + 1)) {
             .runtime => .namespace,
             else => |kind| kind,
         };
     }
 
-    fn members(k: *Known, c: Node.Index, buffer: *[2]Node.Index) []const Node.Index {
-        if (c == .root) return k.tree.rootDecls();
-        return k.tree.fullContainerDecl(buffer, c).?.ast.members;
-    }
-
-    /// The containers the function is in, the file first.
-    fn enclosing(k: *Known) Allocator.Error![]const Node.Index {
-        if (k.containers) |c| return c;
-        const tree = k.tree;
-        var out: std.ArrayList(Node.Index) = .empty;
-        var around: std.ArrayList(Node.Index) = .empty;
-        try out.append(k.arena, .root);
-        var kids: std.ArrayList(Node.Index) = .empty;
-        var node: Node.Index = .root;
-        while (try k.childAround(node, &kids)) |kid| : (node = kid) {
-            if (kid == k.function) break;
-            switch (tree.nodeTag(kid)) {
-                .fn_decl, .test_decl => try around.append(k.arena, kid),
-                else => |tag| if (children.isContainer(tag)) try out.append(k.arena, kid),
-            }
-        }
-        k.containers = out.items;
-        k.around = around.items;
-        return out.items;
-    }
-
-    /// The child of `node` that is the function or has it inside, if one
-    /// does. `kids` is working memory.
-    fn childAround(k: *Known, node: Node.Index, kids: *std.ArrayList(Node.Index)) Allocator.Error!?Node.Index {
-        const tree = k.tree;
-        const first = tree.firstToken(k.function);
-        const last = tree.lastToken(k.function);
-        kids.clearRetainingCapacity();
-        try children.append(k.arena, tree, node, kids);
-        for (kids.items) |kid| {
-            if (kid == k.function or (tree.firstToken(kid) <= first and tree.lastToken(kid) >= last)) return kid;
-        }
-        return null;
-    }
-
-    fn bindingsOf(k: *Known) Allocator.Error!*std.StringHashMapUnmanaged(std.ArrayList(Binding)) {
-        if (k.bindings == null) k.bindings = try collect(k.arena, k.tree, k.function);
+    fn bindingsOf(k: *Known) Allocator.Error!*Bindings {
+        if (k.bindings == null) k.bindings = try collect(k.arena, k.tree, k.function.node);
         return &k.bindings.?;
     }
 };
 
-/// Every name `function` binds, each name's bindings in source order.
-fn collect(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!std.StringHashMapUnmanaged(std.ArrayList(Binding)) {
+fn isFunction(tree: *const Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .fn_decl, .test_decl => true,
+        else => false,
+    };
+}
+
+/// Every name `function` binds.
+fn collect(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!Bindings {
     var c: Collector = .{ .arena = arena, .tree = tree };
     if (tree.nodeTag(function) == .fn_decl) try c.params(function);
     var stack: std.ArrayList(Node.Index) = .empty;
@@ -780,7 +790,6 @@ fn varSource(tree: *const Ast, decl: Ast.full.VarDecl) Source {
 /// The decisions of the function `name` in `source` made at compile time,
 /// a line each as `line:column construct why`, in source order.
 fn expectDecided(source: [:0]const u8, name: []const u8, expected: []const u8) !void {
-    const functions = @import("functions.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -789,7 +798,7 @@ fn expectDecided(source: [:0]const u8, name: []const u8, expected: []const u8) !
     const function = for (try functions.list(arena, &tree)) |f| {
         if (std.mem.eql(u8, f.name, name)) break f;
     } else return error.NoSuchFunction;
-    const d = try of(arena, &tree, function.node);
+    const d = try of(arena, &tree, function);
     var nodes: std.ArrayList(Node.Index) = .empty;
     var it = d.whys.keyIterator();
     while (it.next()) |n| switch (tree.nodeTag(n.*)) {
@@ -1094,10 +1103,10 @@ test "a const read through its container is worked out once, however many read i
     try source.appendSlice(arena, "};\nfn f() void {\n    if (S.a40) g();\n}\n");
     const tree = try Ast.parse(arena, try source.toOwnedSliceSentinel(arena, 0), .{});
     try std.testing.expectEqual(0, tree.errors.len);
-    const decls = tree.rootDecls();
+    const function = (try functions.list(arena, &tree))[0];
 
     var fixed: std.heap.FixedBufferAllocator = .init(try arena.alloc(u8, 1 << 20));
-    const d = try of(fixed.allocator(), &tree, decls[decls.len - 1]);
+    const d = try of(fixed.allocator(), &tree, function);
     try std.testing.expectEqual(1, d.whys.count());
 }
 

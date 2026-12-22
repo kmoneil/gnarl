@@ -181,6 +181,7 @@ fn expectRulesMeasure(doc: []const u8) !void {
         var tree = try Ast.parse(gpa, try arena.dupeSentinel(u8, code, 0), .{});
         defer tree.deinit(gpa);
         const function = try firstFunction(arena, &tree);
+        const decided = try @import("comptime_known.zig").of(arena, &tree, function);
         const a = try std.fmt.parseInt(u32, row.cells[1], 10);
         const b = try std.fmt.parseInt(u32, row.cells[2], 10);
         if (std.mem.eql(u8, row.header, "| Code | params | weighted |")) {
@@ -190,15 +191,15 @@ fn expectRulesMeasure(doc: []const u8) !void {
                 return error.TestUnexpectedResult;
             }
         } else if (std.mem.eql(u8, row.header, "| Code | cyclomatic | cognitive |")) {
-            const cc = try cyclomatic.count(arena, &tree, function.node);
-            const cog = try cognitive.count(arena, &tree, function.node);
+            const cc = try cyclomatic.count(arena, &tree, function.node, decided);
+            const cog = try cognitive.count(arena, &tree, function.node, decided);
             if (cc != a or cog != b) {
                 std.debug.print("skill: `{s}`: says cyclomatic {d} cognitive {d}, gnarl gives {d} and {d}\n", .{ code, a, b, cc, cog });
                 return error.TestUnexpectedResult;
             }
         } else if (std.mem.eql(u8, row.header, "| Code | cyclomatic | nesting |")) {
-            const cc = try cyclomatic.count(arena, &tree, function.node);
-            const depth = try nesting.depth(arena, &tree, function.node);
+            const cc = try cyclomatic.count(arena, &tree, function.node, decided);
+            const depth = try nesting.depth(arena, &tree, function.node, decided);
             if (cc != a or depth != b) {
                 std.debug.print("skill: `{s}`: says cyclomatic {d} nesting {d}, gnarl gives {d} and {d}\n", .{ code, a, b, cc, depth });
                 return error.TestUnexpectedResult;
