@@ -20,7 +20,8 @@
 //! Known at compile time, from the source alone: a literal, a type, a
 //! primitive (`u8`, `true`), a `comptime` parameter or one whose type is
 //! `type`, and a field of one; a local `const` set to what is known, an
-//! `if`'s or `catch`'s capture of what is known, a capture of an `inline
+//! `if`'s or `catch`'s capture of what is known, a prong's of a `switch`
+//! with no label on what is known, a capture of an `inline
 //! for` over what is known, and the tag an `inline` prong captures; a
 //! declaration of a container the function is in, but a `var`; what a
 //! function declared inside another reads of the one around it, which it
@@ -679,7 +680,10 @@ const Collector = struct {
         if (tree.fullWhile(n)) |full| return c.payloads(full.payload_token, full.error_token, .{ .fixed = .runtime });
         if (tree.fullFor(n)) |full| return c.forCaptures(full);
         if (tree.fullSwitch(n)) |full| {
-            for (full.ast.cases) |case| try c.prongCaptures(tree.fullSwitchCase(case).?, full.ast.condition);
+            // A `continue` to a labeled switch gives it another operand, at
+            // run time.
+            const operand: Source = if (full.label_token == null) .{ .of = full.ast.condition } else .{ .fixed = .runtime };
+            for (full.ast.cases) |case| try c.prongCaptures(tree.fullSwitchCase(case).?, operand);
             return;
         }
         switch (tree.nodeTag(n)) {
@@ -711,12 +715,12 @@ const Collector = struct {
 
     /// Each capture of a switch prong: of the operand, but the second of an
     /// inline prong, its tag, known in each copy of the prong.
-    fn prongCaptures(c: *Collector, prong: Ast.full.SwitchCase, operand: Node.Index) Allocator.Error!void {
+    fn prongCaptures(c: *Collector, prong: Ast.full.SwitchCase, operand: Source) Allocator.Error!void {
         var t = prong.payload_token orelse return;
         var i: usize = 0;
         while (c.tree.tokenTag(t) != .pipe) : (t += 1) {
             if (c.tree.tokenTag(t) != .identifier) continue;
-            try c.add(t, if (i == 1 and prong.inline_token != null) .{ .fixed = .value } else .{ .of = operand });
+            try c.add(t, if (i == 1 and prong.inline_token != null) .{ .fixed = .value } else operand);
             i += 1;
         }
     }
@@ -994,6 +998,35 @@ test "captures: an inline for over what is known, an if of what is known, an inl
         \\10:13 if known
         \\14:5 if known
         \\15:9 if known
+        \\
+    );
+}
+
+test "a prong's capture is known when its switch's operand is, but not in a labeled switch, which goes on to others" {
+    try expectDecided(
+        \\fn f(comptime n: u8, comptime u: U, x: u8) void {
+        \\    switch (n) {
+        \\        0 => {},
+        \\        else => |v| if (v > 3) a(),
+        \\    }
+        \\    again: switch (n) {
+        \\        0 => continue :again x,
+        \\        else => |v| if (v > 3) a(),
+        \\    }
+        \\    more: switch (u) {
+        \\        .end => {},
+        \\        inline else => |payload, tag| {
+        \\            if (tag == .a) a();
+        \\            if (payload > 0) continue :more .end;
+        \\        },
+        \\    }
+        \\}
+    , "f",
+        // An inline prong's tag is known in each copy of the prong,
+        // whatever operand came to it.
+        \\2:5 switch known
+        \\4:21 if known
+        \\13:13 if known
         \\
     );
 }
