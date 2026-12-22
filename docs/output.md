@@ -246,8 +246,8 @@ the columns `path`, `line`, `end_line`, `column`, `name`, `kind`,
       the jumps that leave them aside:
       - `helper`: that function's `cyclomatic`, `cognitive` and
         `nesting`, its structures as much shallower as the lines'
-        outermost sat deep, and `params`, how many of `needs` are not an
-        Allocator or Io.
+        outermost sat deep, and `params`, how many of `needs` would count
+        as parameters: not an Allocator, an Io or the function's own self.
       - `rest`: this function's `cyclomatic`, `cognitive` and `lines`
         after, the call a line of its own.
 

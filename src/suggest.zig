@@ -120,7 +120,7 @@ fn estimate(arena: Allocator, tree: *const Ast, function: functions.Function, sp
     };
     for (jumps) |j| c.leaving += @intFromBool(j.leaves(span[0], span[1]));
     const f = try flow.of(arena, tree, function, span[0], span[1]);
-    for (f.needs) |need| c.extracted.helper.params += @intFromBool(!flow.isContext(need.type));
+    c.extracted.helper.params = f.params;
     c.gives = @intCast(f.gives.len);
     return c;
 }

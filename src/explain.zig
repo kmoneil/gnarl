@@ -568,16 +568,12 @@ const Reading = struct {
     fn flowIn(r: Reading, function: functions.Function, span: [2]Ast.TokenIndex, out: *Range) Allocator.Error!void {
         const f = try flow.of(r.scratch, r.tree, function, span[0], span[1]);
         const needs = try r.arena.alloc(flow.Name, f.needs.len);
-        var params_count: u32 = 0;
-        for (f.needs, needs) |n, *o| {
-            o.* = .{ .name = try r.arena.dupe(u8, n.name), .type = try r.arena.dupe(u8, n.type) };
-            params_count += @intFromBool(!flow.isContext(n.type));
-        }
+        for (f.needs, needs) |n, *o| o.* = .{ .name = try r.arena.dupe(u8, n.name), .type = try r.arena.dupe(u8, n.type) };
         const gives = try r.arena.alloc(flow.Given, f.gives.len);
         for (f.gives, gives) |g, *o| o.* = .{ .name = try r.arena.dupe(u8, g.name), .type = try r.arena.dupe(u8, g.type), .why = g.why };
         out.needs = needs;
         out.gives = gives;
-        out.extracted.helper.params = params_count;
+        out.extracted.helper.params = f.params;
     }
 
     /// The jumps among the tokens of `span` that land outside them.
@@ -1522,7 +1518,7 @@ test "a range: what its lines add, and about what moving them out would leave" {
         \\a.zig:2  S.pick  (normal code)
         \\
         \\lines 4-7: cyclomatic +2, cognitive +6 (3 of it for depth), 2 logical lines, the deepest level 3
-        \\moved into a function of its own, about: that function cyclomatic 3, cognitive 4, nesting 2, params 2; S.pick keeps cyclomatic 3, cognitive 2, lines 4
+        \\moved into a function of its own, about: that function cyclomatic 3, cognitive 4, nesting 2, params 1; S.pick keeps cyclomatic 3, cognitive 2, lines 4
         \\it would take s: *S, x: u8; and give back nothing
         \\1 jump leaves those lines and would need reworking if they moved: return at 6:31
         \\
@@ -2023,4 +2019,112 @@ test "a defer whose block goes on past the lines is said apart from the jumps, i
     out.clearRetainingCapacity();
     try write(&out.writer, .csv, e[0..1], .{ .version = "0.0.0" });
     try std.testing.expect(std.mem.find(u8, out.written(), "range,defer,3:5,1,runs after the lines") != null);
+}
+
+/// Checks what `a.zig:A-B`, of the first function of `before`, is estimated
+/// at against what moving the lines gives: `after`, which has that function
+/// as the move leaves it and then the one made of the lines.
+fn expectEstimate(before: [:0]const u8, at: []const u8, after: [:0]const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const estimated = (try explainSource(arena, before, &.{at})).explanations[0].range.?.extracted;
+    const tree = try Ast.parse(arena, after, .{});
+    try std.testing.expectEqual(0, tree.errors.len);
+    var rows: std.ArrayList(report.Row) = .empty;
+    try @import("measure.zig").file(arena, arena, "a.zig", &tree, .normal, &rows);
+    try std.testing.expectEqual(2, rows.items.len);
+    const rest, const helper = rows.items[0..2].*;
+    try std.testing.expectEqualDeep(regions.Extracted{
+        .helper = .{ .cyclomatic = helper.cyclomatic, .cognitive = helper.cognitive, .nesting = helper.nesting, .params = helper.params },
+        .rest = .{ .cyclomatic = rest.cyclomatic, .cognitive = rest.cognitive, .lines = rest.lines },
+    }, estimated);
+}
+
+test "a range's estimate is what moving it gives: headed by a labeled block, which is a level but no structure" {
+    try expectEstimate(
+        \\fn f(xs: []const u8, limit: u8) u8 {
+        \\    const v = blk: {
+        \\        for (xs) |x| {
+        \\            if (x > limit) break :blk x;
+        \\        }
+        \\        break :blk 0;
+        \\    };
+        \\    return v;
+        \\}
+    , "a.zig:2-7",
+        \\fn f(xs: []const u8, limit: u8) u8 {
+        \\    const v = lifted(xs, limit);
+        \\    return v;
+        \\}
+        \\fn lifted(xs: []const u8, limit: u8) u8 {
+        \\    const v = blk: {
+        \\        for (xs) |x| {
+        \\            if (x > limit) break :blk x;
+        \\        }
+        \\        break :blk 0;
+        \\    };
+        \\    return v;
+        \\}
+    );
+}
+
+test "a range's estimate is what moving it gives: from inside a loop and a decided if, its self and its context aside" {
+    try expectEstimate(
+        \\const S = struct {
+        \\    top: u8,
+        \\    fn f(self: *S, comptime T: type, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator, fba: std.heap.FixedBufferAllocator, xs: []const T) void {
+        \\        for (xs) |x| {
+        \\            if (T == u8) {
+        \\                if (x > self.top) {
+        \\                    while (more(gpa, arena, fba)) self.top = x;
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\};
+    , "a.zig:6-8",
+        \\const S = struct {
+        \\    top: u8,
+        \\    fn f(self: *S, comptime T: type, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator, fba: std.heap.FixedBufferAllocator, xs: []const T) void {
+        \\        for (xs) |x| {
+        \\            if (T == u8) {
+        \\                self.lifted(gpa, arena, fba, x);
+        \\            }
+        \\        }
+        \\    }
+        \\    fn lifted(self: *S, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator, fba: std.heap.FixedBufferAllocator, x: u8) void {
+        \\        if (x > self.top) {
+        \\            while (more(gpa, arena, fba)) self.top = x;
+        \\        }
+        \\    }
+        \\};
+    );
+}
+
+test "a range's estimate is what moving it gives: a labeled block that is a statement is a level for nesting alone" {
+    try expectEstimate(
+        \\fn f(xs: []const u8, io: std.Io) void {
+        \\    done: {
+        \\        if (xs.len == 0) break :done;
+        \\        for (xs) |x| {
+        \\            if (x > 0 and x < 9) send(io, x);
+        \\        }
+        \\        flush(io);
+        \\    }
+        \\}
+    , "a.zig:4-6",
+        \\fn f(xs: []const u8, io: std.Io) void {
+        \\    done: {
+        \\        if (xs.len == 0) break :done;
+        \\        lifted(xs, io);
+        \\        flush(io);
+        \\    }
+        \\}
+        \\fn lifted(xs: []const u8, io: std.Io) void {
+        \\    for (xs) |x| {
+        \\        if (x > 0 and x < 9) send(io, x);
+        \\    }
+        \\}
+    );
 }

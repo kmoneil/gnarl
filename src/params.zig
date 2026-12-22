@@ -53,7 +53,7 @@ fn walk(tree: *const Ast, function: functions.Function, sink: ?Sink) std.mem.All
     var first = true;
     while (it.next()) |param| {
         defer first = false;
-        const weight, const why = weigh(tree, function, param, first);
+        const weight, const why = weighParam(tree, function, param, first);
         if (sink) |s| try s.out.append(s.arena, .{
             .name = if (param.name_token) |t| tree.tokenSlice(t) else "",
             .type = if (param.type_expr) |t| text(tree, t) else tree.tokenSlice(param.anytype_ellipsis3.?),
@@ -67,14 +67,22 @@ fn walk(tree: *const Ast, function: functions.Function, sink: ?Sink) std.mem.All
     return total;
 }
 
-/// What `param` adds to the weighted count, `first` when it leads the
-/// list, and why when that is not 1.
-fn weigh(tree: *const Ast, function: functions.Function, param: Ast.full.FnProto.Param, first: bool) struct { u32, []const u8 } {
+/// What a parameter adds to the weighted count, and why when that is not 1.
+pub const Weight = struct { u32, []const u8 };
+
+/// What `param` adds, `first` when it leads the list.
+fn weighParam(tree: *const Ast, function: functions.Function, param: Ast.full.FnProto.Param, first: bool) Weight {
     const type_expr = param.type_expr orelse return switch (tree.tokenTag(param.anytype_ellipsis3.?)) {
         .keyword_anytype => .{ 2, "anytype: a contract the signature does not spell out" },
         // `...` is only for extern functions, which have no body.
         else => .{ 0, "variadic" },
     };
+    return weigh(tree, function, type_expr, first);
+}
+
+/// What a parameter of `function` typed `type_expr` adds, `first` when it
+/// leads the list.
+pub fn weigh(tree: *const Ast, function: functions.Function, type_expr: Node.Index, first: bool) Weight {
     if (first and isSelf(tree, type_expr, function)) return .{ 0, "a leading self" };
     if (contextName(tree, type_expr)) |name| return .{ 0, if (name[0] == 'A') "an Allocator: context, not input" else "an Io: context, not input" };
     if (isTypeType(tree, type_expr)) return .{ 2, "a type parameter: a contract the signature does not spell out" };
@@ -263,9 +271,12 @@ test "a slice of the container, or a pointer to many, is a parameter: a list, no
 test "an Allocator or an Io is left out wherever it stands" {
     try expectCounts(
         \\fn ctx(gpa: std.mem.Allocator, io: std.Io, arena: Allocator, n: u8, w: *std.Io.Writer) void {}
+        \\fn made(arena: *std.heap.ArenaAllocator, fba: std.heap.FixedBufferAllocator, b: FixedBufferAllocator) void {}
     ,
-        // n and w: an Io.Writer is input.
+        // n and w: an Io.Writer is input, and so is what an allocator is
+        // made of.
         \\ctx 2 2
+        \\made 3 3
         \\
     );
 }

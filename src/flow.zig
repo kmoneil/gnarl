@@ -23,6 +23,7 @@ const Allocator = std.mem.Allocator;
 const children = @import("children.zig");
 const functions = @import("functions.zig");
 const lines = @import("lines.zig");
+const params = @import("params.zig");
 
 pub const Name = struct {
     name: []const u8,
@@ -41,6 +42,9 @@ pub const Given = struct {
 pub const Flow = struct {
     needs: []const Name,
     gives: []const Given,
+    /// How many of `needs` would count as parameters, by params.zig's rule:
+    /// not an Allocator, an Io or the function's own self.
+    params: u32,
 };
 
 /// What the tokens `first` to `last` of `function` need and give back.
@@ -57,6 +61,9 @@ const Decl = struct {
     token: Ast.TokenIndex,
     type: []const u8,
     kind: Kind,
+    /// Whether it would count as a parameter; one whose declaration writes
+    /// no type is taken to.
+    counts: bool = true,
     /// Whether it holds its fields and elements itself: a `var` that is no
     /// pointer or slice, as far as its declaration shows.
     holds: bool = false,
@@ -107,9 +114,16 @@ const Scan = struct {
             var buffer: [1]Node.Index = undefined;
             const proto = tree.fullFnProto(&buffer, tree.nodeData(function.node).node_and_node[0]).?;
             var it = proto.iterate(tree);
+            var leads = true;
             while (it.next()) |param| {
+                defer leads = false;
                 const t = param.name_token orelse continue;
-                try s.declare(.{ .token = t, .type = if (param.type_expr) |e| text(tree, e) else "anytype", .kind = .param });
+                try s.declare(.{
+                    .token = t,
+                    .type = if (param.type_expr) |e| text(tree, e) else "anytype",
+                    .kind = .param,
+                    .counts = if (param.type_expr) |e| params.weigh(tree, function, e, leads)[0] > 0 else true,
+                });
             }
         }
         var captured: std.ArrayList(Ast.TokenIndex) = .empty;
@@ -124,6 +138,7 @@ const Scan = struct {
                         .token = decl.ast.mut_token + 1,
                         .type = if (decl.ast.type_node.unwrap()) |t| text(tree, t) else "",
                         .kind = .local,
+                        .counts = if (decl.ast.type_node.unwrap()) |t| params.weigh(tree, function, t, false)[0] > 0 else true,
                         .holds = holdsItself(tree, decl),
                     });
                 },
@@ -290,9 +305,12 @@ const Scan = struct {
 
     fn result(s: *Scan) Allocator.Error!Flow {
         var needs: std.ArrayList(Name) = .empty;
+        var counted: u32 = 0;
         for (s.read_in.keys()) |name| {
             if (s.inside.contains(name)) continue;
-            try needs.append(s.arena, .{ .name = name, .type = s.decls.get(name).?.type });
+            const decl = s.decls.get(name).?;
+            try needs.append(s.arena, .{ .name = name, .type = decl.type });
+            counted += @intFromBool(decl.counts);
         }
         // In source order, those assigned first.
         s.assigned.sort(InOrder{ .at = s.assigned.values() });
@@ -307,15 +325,9 @@ const Scan = struct {
             if (!s.read_after.contains(name) or !s.declaredLocal(name)) continue;
             try gives.append(s.arena, .{ .name = name, .type = s.decls.get(name).?.type, .why = "declared in the lines" });
         }
-        return .{ .needs = needs.items, .gives = gives.items };
+        return .{ .needs = needs.items, .gives = gives.items, .params = counted };
     }
 };
-
-/// Whether a parameter typed `type_text` is context the parameter count
-/// leaves out: an Allocator or an Io.
-pub fn isContext(type_text: []const u8) bool {
-    return std.mem.endsWith(u8, type_text, "Allocator") or std.mem.eql(u8, type_text, "Io") or std.mem.endsWith(u8, type_text, ".Io");
-}
 
 /// Whether the variable `decl` declares holds its fields and elements
 /// itself, so that setting one changes it: a `var` whose type is no pointer
