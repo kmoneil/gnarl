@@ -275,7 +275,10 @@ and what it cut short on the way.
 - An unlabeled `break` or `continue` costs nothing: it ends only the
   step a reader is already in.
 - A labeled block used as a value costs 1 for itself, however many
-  `break`s give it its value, and opens a level.
+  `break`s give it its value, and opens a level. One that is a
+  statement, or all that a `defer`, `errdefer`, `comptime` or
+  `nosuspend` statement does, costs nothing and opens none: its `break`
+  is a way to leave early.
 
 ```zig
 fn firstShared(xs: []const u8, ys: []const u8) ?u8 {
@@ -302,6 +305,18 @@ fn width(kind: Kind, bits: u16) u16 {
 ```
 
 Cognitive 3.
+
+```zig
+fn send(w: *Writer, quiet: bool) !void {
+    defer report: { // 0: what the defer does, not a value
+        if (quiet) break :report; // 1
+        w.report();
+    }
+    try w.flush();
+}
+```
+
+Cognitive 1.
 
 A `break` that gives a block its value from inside a loop in that block
 ends the loop too, and costs 1:
