@@ -35,9 +35,19 @@ pub const Reason = struct {
     node: Node.Index,
     /// The test block's `test` keyword, or the declaration's name.
     name: Ast.TokenIndex,
-    /// Where test code uses the declaration, in source order; empty for a
-    /// test block.
-    uses: []const Ast.TokenIndex,
+    /// Where test code uses the declaration; none for a test block.
+    uses: Uses,
+};
+
+/// The uses of a declaration outside itself, in source order: those before
+/// it, then those after. Declarations with one name share one list.
+pub const Uses = struct {
+    before: []const Ast.TokenIndex = &.{},
+    after: []const Ast.TokenIndex = &.{},
+
+    fn count(u: Uses) usize {
+        return u.before.len + u.after.len;
+    }
 };
 
 /// For each of `listed`, `tree`'s functions as `functions.list` gives
@@ -45,8 +55,8 @@ pub const Reason = struct {
 /// `arena`, as is the working memory.
 pub fn judge(arena: Allocator, tree: *const Ast, listed: []const functions.Function) Allocator.Error![]const ?Reason {
     const spans = try collect(arena, tree);
-    try findUses(arena, tree, spans, try declaredNames(arena, tree));
-    rule(spans);
+    const names = try findUses(arena, tree, spans, try declaredNames(arena, tree));
+    try rule(arena, spans, names);
     return reasons(arena, spans, listed);
 }
 
@@ -62,24 +72,52 @@ const Span = struct {
     /// The innermost span it is inside.
     parent: ?u32 = null,
     /// A declaration's uses outside itself.
-    uses: std.ArrayList(Use) = .empty,
+    uses: Uses = .{},
     /// A declaration not yet ruled out: nothing but test code, or a
     /// declaration not yet ruled out, uses it.
     kept: bool = false,
     /// A declaration test code uses, and nothing else does.
     used: bool = false,
+};
 
-    fn contains(s: Span, token: Ast.TokenIndex) bool {
-        return s.first <= token and token <= s.last;
+/// What a file has by one name.
+const Named = struct {
+    /// The declarations with it, as spans, in source order.
+    spans: std.ArrayList(u32) = .empty,
+    /// Each identifier with it that declares nothing, in source order.
+    uses: std.ArrayList(Ast.TokenIndex) = .empty,
+    /// The innermost span each of those is in.
+    in: std.ArrayList(?u32) = .empty,
+
+    /// Sets the uses of each declaration outside itself: what is inside
+    /// one is a run of the list, as the list is in source order.
+    fn share(n: Named, spans: []Span) void {
+        for (n.spans.items) |i| {
+            const s = &spans[i];
+            s.uses = .{
+                .before = n.uses.items[0..firstAfter(n.uses.items, s.first)],
+                .after = n.uses.items[firstAfter(n.uses.items, s.last + 1)..],
+            };
+        }
+    }
+
+    /// Fills `counts` with how many of the uses before each, and of all of
+    /// them last, are in a test block or a declaration with `flag` set.
+    fn tally(n: Named, spans: []const Span, comptime flag: Flag, counts: []u32) []const u32 {
+        counts[0] = 0;
+        for (n.in.items, 0..) |in, i| counts[i + 1] = counts[i] + @intFromBool(within(spans, in, flag));
+        return counts[0 .. n.in.items.len + 1];
     }
 };
 
-/// An identifier with a declaration's name, and the innermost span it is
-/// in.
-const Use = struct {
-    token: Ast.TokenIndex,
-    in: ?u32,
-};
+/// How many of `tokens`, which are in order, are before `token`.
+fn firstAfter(tokens: []const Ast.TokenIndex, token: Ast.TokenIndex) usize {
+    return std.sort.lowerBound(Ast.TokenIndex, tokens, token, struct {
+        fn order(wanted: Ast.TokenIndex, t: Ast.TokenIndex) std.math.Order {
+            return std.math.order(wanted, t);
+        }
+    }.order);
+}
 
 /// Every span in `tree`, in source order, a span before those inside it,
 /// each with its parent.
@@ -204,75 +242,84 @@ fn markNames(tree: *const Ast, node: Node.Index, names: *std.bit_set.Dynamic) vo
     }
 }
 
-/// Sets each declaration's uses outside itself: each identifier with its
-/// name but those `names` holds.
-fn findUses(arena: Allocator, tree: *const Ast, spans: []Span, names: std.bit_set.Dynamic) Allocator.Error!void {
-    var by_name: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+/// Sets each declaration's uses outside itself, each identifier with its
+/// name but those `declares` holds, and returns what there is by each name
+/// a declaration has, in the order they are first declared.
+fn findUses(arena: Allocator, tree: *const Ast, spans: []Span, declares: std.bit_set.Dynamic) Allocator.Error![]Named {
+    var by_name: std.array_hash_map.String(Named) = .empty;
     for (spans, 0..) |s, i| {
         if (s.is_test) continue;
         const entry = try by_name.getOrPut(arena, tree.tokenSlice(s.name));
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(arena, @intCast(i));
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        try entry.value_ptr.spans.append(arena, @intCast(i));
     }
     var sweep: Sweep = .{ .spans = spans };
     for (0..tree.tokens.len) |t| {
         const token: Ast.TokenIndex = @intCast(t);
         sweep.to(token);
-        if (tree.tokenTag(token) != .identifier or names.isSet(token)) continue;
-        const named = by_name.get(tree.tokenSlice(token)) orelse continue;
-        for (named.items) |i| {
-            if (spans[i].contains(token)) continue;
-            try spans[i].uses.append(arena, .{ .token = token, .in = sweep.at });
-        }
+        if (tree.tokenTag(token) != .identifier or declares.isSet(token)) continue;
+        const named = by_name.getPtr(tree.tokenSlice(token)) orelse continue;
+        try named.uses.append(arena, token);
+        try named.in.append(arena, sweep.at);
     }
+    for (by_name.values()) |n| n.share(spans);
+    return by_name.values();
 }
 
-/// Marks each declaration test code uses and nothing else does.
-fn rule(spans: []Span) void {
+/// Marks each declaration test code uses and nothing else does. The
+/// working memory is allocated with `arena`.
+fn rule(arena: Allocator, spans: []Span, names: []const Named) Allocator.Error!void {
+    var most: usize = 0;
+    for (names) |n| most = @max(most, n.uses.items.len);
+    const counts = try arena.alloc(u32, most + 1);
     // First rule out each declaration something other than test code
     // uses. What is not ruled out yet counts as test code meanwhile, so
     // declarations that use only each other stay in.
-    for (spans) |*s| s.kept = !s.is_test and s.uses.items.len > 0;
-    while (ruleOut(spans)) {}
+    for (spans) |*s| s.kept = !s.is_test and s.uses.count() > 0;
+    while (ruleOut(spans, names, counts)) {}
     // Then, of those left, keep what test code reaches: a declaration used
     // by a test block, or by one kept so.
-    while (reach(spans)) {}
+    while (reach(spans, names, counts)) {}
 }
 
 /// Rules out each declaration kept that something other than test code,
 /// or a declaration still kept, uses. Returns whether it ruled any out.
-fn ruleOut(spans: []Span) bool {
+fn ruleOut(spans: []Span, names: []const Named, counts: []u32) bool {
     var changed = false;
-    for (spans) |*s| {
-        if (!s.kept or allWithin(spans, s.uses.items, .kept)) continue;
-        s.kept = false;
-        changed = true;
+    for (names) |n| {
+        const up_to = n.tally(spans, .kept, counts);
+        for (n.spans.items) |i| {
+            const s = &spans[i];
+            if (!s.kept or usesIn(up_to, s.uses) == s.uses.count()) continue;
+            s.kept = false;
+            changed = true;
+        }
     }
     return changed;
 }
 
 /// Marks each declaration kept that a test block, or a declaration
 /// marked, uses. Returns whether it marked any.
-fn reach(spans: []Span) bool {
+fn reach(spans: []Span, names: []const Named, counts: []u32) bool {
     var changed = false;
-    for (spans) |*s| {
-        if (!s.kept or s.used or !anyWithin(spans, s.uses.items, .used)) continue;
-        s.used = true;
-        changed = true;
+    for (names) |n| {
+        const up_to = n.tally(spans, .used, counts);
+        for (n.spans.items) |i| {
+            const s = &spans[i];
+            if (!s.kept or s.used or usesIn(up_to, s.uses) == 0) continue;
+            s.used = true;
+            changed = true;
+        }
     }
     return changed;
 }
 
 const Flag = enum { kept, used };
 
-fn allWithin(spans: []const Span, uses: []const Use, comptime flag: Flag) bool {
-    for (uses) |u| if (!within(spans, u.in, flag)) return false;
-    return true;
-}
-
-fn anyWithin(spans: []const Span, uses: []const Use, comptime flag: Flag) bool {
-    for (uses) |u| if (within(spans, u.in, flag)) return true;
-    return false;
+/// How many of `uses` `Named.tally` counted, given what it returned.
+fn usesIn(up_to: []const u32, uses: Uses) usize {
+    const last = up_to.len - 1;
+    return up_to[uses.before.len] + (up_to[last] - up_to[last - uses.after.len]);
 }
 
 /// Whether span `in`, or one it is inside, is a test block or a
@@ -295,9 +342,7 @@ fn reasons(arena: Allocator, spans: []const Span, listed: []const functions.Func
         while (at) |i| : (at = spans[i].parent) {
             const s = spans[i];
             if (!s.is_test and !s.used) continue;
-            const uses = try arena.alloc(Ast.TokenIndex, s.uses.items.len);
-            for (s.uses.items, uses) |u, *token| token.* = u.token;
-            reason.* = .{ .node = s.node, .name = s.name, .uses = uses };
+            reason.* = .{ .node = s.node, .name = s.name, .uses = s.uses };
             break;
         }
     }
@@ -321,7 +366,9 @@ fn expectJudged(source: [:0]const u8, expected: []const u8) !void {
         try got.appendSlice(arena, function.name);
         if (reason) |r| {
             try got.print(arena, ": test code, by {s}", .{tree.tokenSlice(r.name)});
-            for (r.uses) |use| try got.print(arena, " {d}", .{tree.tokenLocation(0, use).line + 1});
+            for ([_][]const Ast.TokenIndex{ r.uses.before, r.uses.after }) |uses| {
+                for (uses) |use| try got.print(arena, " {d}", .{tree.tokenLocation(0, use).line + 1});
+            }
         }
         try got.append(arena, '\n');
     }
