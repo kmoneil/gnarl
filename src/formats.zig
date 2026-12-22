@@ -76,23 +76,24 @@ pub fn fieldPrint(w: *Writer, kind: Delimited, first: bool, comptime fmt: []cons
     if (!first) try w.writeByte(if (kind == .csv) ',' else '\t');
     const quoted = kind == .csv and try needsQuotes(fmt, args);
     if (quoted) try w.writeByte('"');
-    var pieces: Pieces = .{ .out = w, .kind = kind };
+    var pieces: Pieces = .{ .out = w, .as = if (kind == .csv) .csv else .tsv };
     try pieces.writer.print(fmt, args);
     if (quoted) try w.writeByte('"');
 }
 
 /// Whether a csv field printed so holds what only a quoted one may.
 fn needsQuotes(comptime fmt: []const u8, args: anytype) Writer.Error!bool {
-    var pieces: Pieces = .{ .out = null, .kind = .csv };
+    var pieces: Pieces = .{ .out = null, .as = .csv };
     try pieces.writer.print(fmt, args);
     return pieces.special;
 }
 
 /// A writer that passes what it is given on to `out`, escaped as the
-/// inside of a `kind` field. With no `out`, it only looks.
+/// inside of a quoted csv field, of a tsv field or of a Markdown table's
+/// cell. With no `out`, it only looks.
 const Pieces = struct {
     out: ?*Writer,
-    kind: Delimited,
+    as: enum { csv, tsv, cell },
     /// Whether anything written needs a csv field to be quoted.
     special: bool = false,
     /// No buffer, so every byte written is passed on at once.
@@ -115,9 +116,10 @@ const Pieces = struct {
             p.special = p.special or std.mem.findAny(u8, bytes, ",\"\r\n") != null;
             return;
         };
-        for (bytes) |c| switch (p.kind) {
+        for (bytes) |c| switch (p.as) {
             .csv => if (c == '"') try out.writeAll("\"\"") else try out.writeByte(c),
             .tsv => try tsvByte(out, c),
+            .cell => if (c == '|') try out.writeAll("\\|") else try out.writeByte(c),
         };
     }
 };
@@ -131,6 +133,60 @@ fn tsvByte(w: *Writer, c: u8) Writer.Error!void {
         else => try w.writeByte(c),
     }
 }
+
+/// A piece of source on one line: each line break in it, and the space
+/// around it, as one space.
+pub const Folded = struct {
+    text: []const u8,
+
+    pub fn format(f: Folded, w: *Writer) Writer.Error!void {
+        var lines = std.mem.tokenizeAny(u8, f.text, "\r\n");
+        var first = true;
+        while (lines.next()) |line| {
+            // As written up to its first line break, trimmed after it.
+            const part = if (first) line else std.mem.trimStart(u8, line, " \t");
+            const last = lines.peek() == null;
+            if (!first and part.len > 0) try w.writeByte(' ');
+            try w.writeAll(if (last) part else std.mem.trimEnd(u8, part, " \t"));
+            first = false;
+        }
+    }
+};
+
+/// `text`, and then `line` and `more`, as one Markdown code span, on one
+/// line: fenced with one more backtick than the longest run in it.
+pub const Code = struct {
+    text: []const u8,
+    line: ?u32 = null,
+    more: []const u8 = "",
+    /// Whether it is in a table, where each `|` is escaped so that it ends
+    /// no cell. Elsewhere the escape would show.
+    in: enum { cell, prose } = .cell,
+
+    pub fn format(c: Code, w: *Writer) Writer.Error!void {
+        var longest: usize = 0;
+        var run: usize = 0;
+        for (c.text) |byte| {
+            run = if (byte == '`') run + 1 else 0;
+            longest = @max(longest, run);
+        }
+        const pad = c.text.len > 0 and (c.text[0] == '`' or c.text[c.text.len - 1] == '`');
+        try w.splatByteAll('`', longest + 1);
+        if (pad) try w.writeByte(' ');
+        const folded: Folded = .{ .text = c.text };
+        switch (c.in) {
+            .cell => {
+                var pieces: Pieces = .{ .out = w, .as = .cell };
+                try pieces.writer.print("{f}", .{folded});
+            },
+            .prose => try folded.format(w),
+        }
+        if (c.line) |line| try w.print(":{d}", .{line});
+        try w.writeAll(c.more);
+        if (pad) try w.writeByte(' ');
+        try w.splatByteAll('`', longest + 1);
+    }
+};
 
 /// `items`, separated by spaces: a list in one field.
 pub const Spaced = struct {
@@ -151,6 +207,26 @@ pub fn header(w: *Writer, kind: Delimited, names: []const []const u8) Writer.Err
 }
 
 // For the tests: read the documents back.
+
+/// Fails when a row of a Markdown table in `document` has not the cells
+/// its header has. Every line of a table begins with `|`, and nothing else
+/// does.
+pub fn expectWholeTables(document: []const u8) !void {
+    var header_cells: ?usize = null;
+    var lines = std.mem.splitScalar(u8, document, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "|")) {
+            header_cells = null;
+            continue;
+        }
+        var cells: usize = 0;
+        for (line, 0..) |c, i| cells += @intFromBool(c == '|' and (i == 0 or line[i - 1] != '\\'));
+        errdefer std.debug.print("in this row: {s}\n", .{line});
+        try std.testing.expectEqual(header_cells orelse cells, cells);
+        try std.testing.expect(line[line.len - 1] == '|');
+        header_cells = cells;
+    }
+}
 
 /// Splits csv or tsv text into rows of fields, undoing the quoting or
 /// escaping. Allocated with `arena`.
@@ -402,6 +478,18 @@ test "fieldPrint: a field in pieces reads back as if it were one, whatever its l
         try std.testing.expectEqualStrings("x:  12", rows[0][1]);
         try std.testing.expectEqualStrings("18446744073709551615", rows[0][2]);
     }
+}
+
+test "Code: fenced past its backticks, on one line, its bars escaped in a table alone" {
+    for ([_]struct { Code, []const u8 }{
+        .{ .{ .text = "f" }, "`f`" },
+        .{ .{ .text = "src/a.zig", .line = 12 }, "`src/a.zig:12`" },
+        .{ .{ .text = "for (xs) |x| {", .more = "..." }, "`for (xs) \\|x\\| {...`" },
+        .{ .{ .text = "for (xs) |x| {", .in = .prose }, "`for (xs) |x| {`" },
+        .{ .{ .text = "a`b" }, "``a`b``" },
+        .{ .{ .text = "`a``" }, "``` `a`` ```" },
+        .{ .{ .text = "struct {\r\n    a: u8,\n\n    b: u8,  \n}" }, "`struct { a: u8, b: u8, }`" },
+    }) |case| try std.testing.expectFmt(case[1], "{f}", .{case[0]});
 }
 
 test "readXml: an element left open, or closed out of order, is an error" {
