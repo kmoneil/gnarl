@@ -23,7 +23,8 @@
 //! `if`'s or `catch`'s capture of what is known, a prong's of a `switch`
 //! with no label on what is known, a capture of an `inline
 //! for` over what is known, and the tag an `inline` prong captures; a
-//! declaration of a container the function is in, but a `var`; what a
+//! declaration of a container the function is in, but a `var` or an
+//! `extern const`, whose value the linker gives; what a
 //! function declared inside another reads of the one around it, which it
 //! can read only when it is known; the reflection builtins (`@typeInfo`,
 //! `@TypeOf`, `@sizeOf`, `@hasDecl` and the like); `@import("builtin")`
@@ -517,7 +518,8 @@ const Known = struct {
         return .runtime;
     }
 
-    /// What `c` declares by `name`, if it does: a `var` is not known; a
+    /// What `c` declares by `name`, if it does: a `var` is not known, nor a
+    /// `const` with no value here, which is an `extern` one; any other
     /// `const` and a function are.
     fn declared(k: *Known, c: Node.Index, name: []const u8, depth: u32) Allocator.Error!?Kind {
         const tree = k.tree;
@@ -528,7 +530,7 @@ const Known = struct {
             // A function.
             const decl = tree.fullVarDecl(m) orelse return .value;
             if (tree.tokenTag(decl.ast.mut_token) == .keyword_var) return .runtime;
-            const init = decl.ast.init_node.unwrap() orelse return .namespace;
+            const init = decl.ast.init_node.unwrap() orelse return .runtime;
             return try k.declaredConst(c, init, depth);
         }
         return null;
@@ -931,6 +933,23 @@ test "a container's const is known, its var not; builtin is known, another file'
         \\22:5 if known
         \\23:5 if known
         \\24:5 if known
+        \\
+    );
+}
+
+test "an extern const is not known, as its value is the linker's; its type is" {
+    try expectDecided(
+        \\extern const linked: u32;
+        \\const S = struct {
+        \\    extern const deep: u32;
+        \\};
+        \\fn f() void {
+        \\    if (linked > 0) a();
+        \\    if (S.deep > 0) a();
+        \\    if (@TypeOf(linked) == u32) a();
+        \\}
+    , "f",
+        \\8:5 if known
         \\
     );
 }
