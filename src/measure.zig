@@ -85,4 +85,6 @@ test "the memory a file takes grows in step with it: functions that each read wh
     try expectInStep("const debug = true;\n", "fn f{d}(x: u8) void {{ if (debug) g(x); }}", "");
     try expectInStep("", "fn f{d}(x: u8) void {{ if (nowhere) g(x); }}", "");
     try expectInStep("fn outer(comptime n: u8) void {\n", "const S{d} = struct {{ fn f(x: u8) void {{ if (n > 1) g(x); }} }};", "}\n");
+    // Structs that each declare and use the same name.
+    try expectInStep("", "const S{d} = struct {{ const Self = @This(); fn f(s: Self) void {{ g(s); }} }};", "");
 }

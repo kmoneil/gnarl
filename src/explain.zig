@@ -327,10 +327,10 @@ fn testCodeOf(arena: Allocator, tree: *const Ast, index: LineIndex, function: fu
     const r = reason orelse return null;
     if (function.kind == .@"test" and r.node == function.node) return null;
     var used_at: std.ArrayList(u32) = .empty;
-    for (r.uses) |use| {
+    for ([_][]const Ast.TokenIndex{ r.uses.before, r.uses.after }) |uses| for (uses) |use| {
         const line = index.ofToken(tree, use).line;
         if (used_at.last() != line) try used_at.append(arena, line);
-    }
+    };
     if (r.node == function.node) return .{ .in = null, .used_at = used_at.items };
     var name: std.ArrayList(u8) = .empty;
     try name.appendSlice(arena, tree.tokenSlice(r.name));
