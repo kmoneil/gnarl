@@ -1319,6 +1319,20 @@ fn runGnarl(dir: Io.Dir, argv: []const []const u8) !std.process.RunResult {
     return std.process.run(gpa, io, .{ .argv = full.items, .cwd = .{ .dir = dir } });
 }
 
+/// Runs git in `dir`, which must exit 0.
+fn runGit(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const u8) !void {
+    const argv = try std.mem.concat(arena, []const u8, &.{ &.{"git"}, args });
+    const r = try std.process.run(arena, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
+    errdefer std.debug.print("git {s}: {s}\n", .{ args[0], r.stderr });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+}
+
+/// Commits everything in the work tree `dir`, by an author of its own.
+fn commitAll(arena: std.mem.Allocator, dir: Io.Dir) !void {
+    try runGit(arena, dir, &.{ "add", "." });
+    try runGit(arena, dir, &.{ "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "start" });
+}
+
 /// Runs gnarl in `dir` and checks how it exits and what it writes.
 fn expectRun(dir: Io.Dir, argv: []const []const u8, exit: u8, stdout: []const u8, stderr: []const u8) !void {
     const result = try runGnarl(dir, argv);
@@ -1370,8 +1384,7 @@ test "in a git work tree, what git ignores is not read; --no-ignore reads it" {
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/_tmp/b.zig", .data = "fn b( {}\n" });
     var proj = try tmp.dir.openDir(io, "proj", .{});
     defer proj.close(io);
-    const init = try std.process.run(arena, io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .dir = proj } });
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, init.term);
+    try runGit(arena, proj, &.{ "init", "-q" });
 
     // gnarl walks its own current directory here, as a person running it
     // in a repository does.
@@ -1791,14 +1804,8 @@ test "--diff: the functions a change touched, before and after, worse first" {
     defer proj.close(io);
     try proj.writeFile(io, .{ .sub_path = "a.zig", .data = "fn grows(c: bool) void {\n    if (c) {}\n}\nfn tidied() void {}\nfn dropped() void {}\nfn kept() void {}\n" });
     try proj.writeFile(io, .{ .sub_path = "b.zig", .data = "fn gone() void {}\nfn travels() void {}\n" });
-    for ([_][]const []const u8{
-        &.{ "git", "init", "-q" },
-        &.{ "git", "add", "." },
-        &.{ "git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "start" },
-    }) |argv| {
-        const r = try std.process.run(arena, io, .{ .argv = argv, .cwd = .{ .dir = proj } });
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
-    }
+    try runGit(arena, proj, &.{ "init", "-q" });
+    try commitAll(arena, proj);
     // grows gets worse, tidied gets a comment, dropped goes, fresh comes;
     // kept only moves down; b.zig is deleted; c.zig is new and untracked,
     // and travels moved there from b.zig as it was.
@@ -1828,6 +1835,41 @@ test "--diff: the functions a change touched, before and after, worse first" {
     var dot_git = try proj.openDir(io, ".git", .{});
     defer dot_git.close(io);
     try expectRun(dot_git, &.{ "--diff", "HEAD" }, 2, "No function touched since HEAD.\n", "gnarl: --diff: the current directory is not in a git work tree\n");
+}
+
+test "--diff: with the work tree in CRLF and the commit in LF, only what was edited is touched" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try walk.needGit(arena, io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try runGit(arena, proj, &.{ "init", "-q" });
+    // What Git for Windows sets: git takes each \r\n in as \n.
+    try runGit(arena, proj, &.{ "config", "core.autocrlf", "true" });
+    try runGit(arena, proj, &.{ "config", "core.safecrlf", "false" });
+    try proj.writeFile(io, .{ .sub_path = "a.zig", .data = "fn one() u8 {\r\n    return 1;\r\n}\r\nfn two() u8 {\r\n    return 2;\r\n}\r\n" });
+    try proj.writeFile(io, .{ .sub_path = "b.zig", .data = "fn travels() u8 {\r\n    return 3;\r\n}\r\n" });
+    try commitAll(arena, proj);
+    try proj.writeFile(io, .{ .sub_path = "a.zig", .data = "fn one() u8 {\r\n    return 9;\r\n}\r\nfn two() u8 {\r\n    return 2;\r\n}\r\n" });
+    try proj.deleteFile(io, "b.zig");
+    try proj.writeFile(io, .{ .sub_path = "c.zig", .data = "fn travels() u8 {\r\n    return 3;\r\n}\r\n" });
+
+    try expectRun(proj, &.{ "--diff", "HEAD" }, 0,
+        \\change  cyclomatic  cognitive  lines  nesting  params  weighted  location  function
+        \\same    1           0          2      0        0       0         a.zig:1   one
+        \\moved   1           0          2      0        0       0         c.zig:1   travels (moved from b.zig:1)
+        \\
+        \\2 functions touched in 3 files since HEAD: 0 worse, 0 mixed, 0 added, 1 the same, 0 better, 0 removed, 1 moved.
+        \\Nothing got worse.
+        \\None of them is over a critical limit now.
+        \\
+    ++ thresholds_line, "");
 }
 
 test "a reader that stops early ends the report quietly" {

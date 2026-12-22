@@ -279,7 +279,9 @@ fn side(arena: Allocator, scratch: Allocator, path: []const u8, tree: *const Ast
     return .{ .rows = rows.items, .keys = try baseline.keys(scratch, rows.items), .texts = texts };
 }
 
-/// The source of `function` without the functions declared inside it.
+/// The source of `function` without the functions declared inside it, each
+/// line ending as `\n`: git keeps a file with those, and may write it out
+/// to the work tree with `\r\n` (`core.autocrlf`).
 fn ownText(arena: Allocator, scratch: Allocator, tree: *const Ast, function: Ast.Node.Index) Allocator.Error![]const u8 {
     var cuts: std.ArrayList([2]u32) = .empty;
     var stack: std.ArrayList(Ast.Node.Index) = .empty;
@@ -297,11 +299,21 @@ fn ownText(arena: Allocator, scratch: Allocator, tree: *const Ast, function: Ast
     var pos: usize = tree.tokenStart(tree.firstToken(function));
     var out: std.ArrayList(u8) = .empty;
     for (cuts.items) |cut| {
-        try out.appendSlice(arena, tree.source[pos..cut[0]]);
+        try appendLines(arena, &out, tree.source[pos..cut[0]]);
         pos = cut[1];
     }
-    try out.appendSlice(arena, tree.source[pos..end]);
+    try appendLines(arena, &out, tree.source[pos..end]);
     return out.items;
+}
+
+/// Appends `text` to `out`, each `\r\n` in it as `\n`.
+fn appendLines(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    var rest = text;
+    while (std.mem.find(u8, rest, "\r\n")) |i| {
+        try out.appendSlice(arena, rest[0..i]);
+        rest = rest[i + 1 ..];
+    }
+    try out.appendSlice(arena, rest);
 }
 
 fn cutBefore(_: void, a: [2]u32, b: [2]u32) bool {
