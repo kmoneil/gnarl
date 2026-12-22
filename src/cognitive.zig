@@ -84,6 +84,20 @@ pub fn explain(arena: Allocator, tree: *const Ast, function: Node.Index, decided
     return total;
 }
 
+/// A statement of a block, and how many levels it sits in.
+pub const Statement = struct {
+    /// Its first token.
+    token: Ast.TokenIndex,
+    depth: u32,
+};
+
+/// Every statement of every block in `function`'s own code, appended to
+/// `out` in no particular order. Allocated with `arena`.
+pub fn statements(arena: Allocator, tree: *const Ast, function: Node.Index, decided: Decided, out: *std.ArrayList(Statement)) Allocator.Error!void {
+    var w: Walk = .{ .arena = arena, .tree = tree, .decided = decided, .sink = null, .statements = out };
+    _ = try w.run(function);
+}
+
 /// A node still to visit.
 const Item = struct {
     node: Node.Index,
@@ -127,6 +141,8 @@ const Walk = struct {
     tree: *const Ast,
     /// Where each cost goes, when explaining.
     sink: ?*std.ArrayList(Cost),
+    /// Where each statement goes, when they are asked for.
+    statements: ?*std.ArrayList(Statement) = null,
     total: u32 = 0,
     stack: std.ArrayList(Item) = .empty,
     kids: std.ArrayList(Node.Index) = .empty,
@@ -146,6 +162,9 @@ const Walk = struct {
     }
 
     fn visit(w: *Walk, item: Item) Allocator.Error!void {
+        if (item.place == .statement) if (w.statements) |out| {
+            try out.append(w.arena, .{ .token = w.tree.firstToken(item.node), .depth = item.depth });
+        };
         switch (w.tree.nodeTag(item.node)) {
             // Measured on their own.
             .fn_decl, .test_decl => {},

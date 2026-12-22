@@ -27,6 +27,8 @@ pub const Facts = struct {
     /// The first code token of each logical line.
     lines: []const Ast.TokenIndex,
     levels: []const nesting.Level,
+    /// Each statement of each block, and the levels cognitive has it in.
+    statements: []const cognitive.Statement,
 
     /// `decided` is the decisions of `function` made at compile time.
     pub fn of(arena: Allocator, tree: *const Ast, function: Node.Index, decided: comptime_known.Decided) Allocator.Error!Facts {
@@ -38,7 +40,15 @@ pub const Facts = struct {
         _ = try lines.firsts(arena, tree, function, &firsts);
         var opened: std.ArrayList(nesting.Level) = .empty;
         _ = try nesting.levels(arena, tree, function, decided, &opened);
-        return .{ .branches = branches.items, .costs = costs.items, .lines = firsts.items, .levels = opened.items };
+        var statements: std.ArrayList(cognitive.Statement) = .empty;
+        try cognitive.statements(arena, tree, function, decided, &statements);
+        return .{
+            .branches = branches.items,
+            .costs = costs.items,
+            .lines = firsts.items,
+            .levels = opened.items,
+            .statements = statements.items,
+        };
     }
 };
 
@@ -53,9 +63,14 @@ pub const Sum = struct {
     nesting: u32 = 0,
     /// The structures charged in it: the costs that grow with depth.
     structures: u32 = 0,
-    /// The least depth a structure in it sits at: its outermost
-    /// structures'. Null when it has none.
+    /// The least depth a statement or a structure in it sits at: how much
+    /// shallower its structures are on their own. Null when it has none. A
+    /// labeled block that is a value is a level and no structure, so what
+    /// is in it sits deeper than the statement it is in.
     base: ?u32 = null,
+    /// The least level a construct that opens one in it sits at, which is
+    /// nesting's `base`.
+    level: ?u32 = null,
 
     /// What the facts with a token from `first` to `last` add.
     pub fn of(facts: Facts, first: Ast.TokenIndex, last: Ast.TokenIndex) Sum {
@@ -76,8 +91,16 @@ pub const Sum = struct {
         for (facts.lines) |t| s.lines += @intFromBool(span.holds(t));
         for (facts.levels) |l| if (span.holds(l.token)) {
             s.nesting = @max(s.nesting, l.level);
+            s.level = least(s.level, l.level - 1);
+        };
+        for (facts.statements) |st| if (span.holds(st.token)) {
+            s.base = least(s.base, st.depth);
         };
         return s;
+    }
+
+    fn least(seen: ?u32, depth: u32) u32 {
+        return @min(seen orelse depth, depth);
     }
 
     fn addCost(s: *Sum, c: cognitive.Cost) void {
@@ -85,7 +108,7 @@ pub const Sum = struct {
         s.depth += c.depth;
         if (!c.structure) return;
         s.structures += 1;
-        s.base = @min(s.base orelse c.depth, c.depth);
+        s.base = least(s.base, c.depth);
     }
 };
 
@@ -424,11 +447,11 @@ fn blockLabel(tree: *const Ast, node: Node.Index) ?Ast.TokenIndex {
 
 /// What lifting a range out into a function of its own would leave, about:
 /// the new function's numbers, its structures as much shallower as the
-/// range's outermost ones sit deep, and what the old one keeps. Jumps out
-/// of the range, which would need reworking, are not accounted for.
+/// range's outermost statements sit deep, and what the old one keeps. Jumps
+/// out of the range, which would need reworking, are not accounted for.
 pub const Extracted = struct {
-    /// `params` is what the lines read that the function declares outside
-    /// them, an Allocator or Io aside; set by whoever knows it.
+    /// `params` is flow's, how many of the names the lines need would
+    /// count; set by whoever knows it.
     helper: struct { cyclomatic: u32, cognitive: u32, nesting: u32, params: u32 = 0 },
     rest: struct { cyclomatic: u32, cognitive: u32, lines: u32 },
 
@@ -439,7 +462,7 @@ pub const Extracted = struct {
             .helper = .{
                 .cyclomatic = 1 + range.cyclomatic,
                 .cognitive = range.cognitive - base * range.structures,
-                .nesting = range.nesting -| base,
+                .nesting = range.nesting -| (range.level orelse 0),
             },
             // The call stays, a line of its own.
             .rest = .{
@@ -498,8 +521,8 @@ test "a body's regions add up to the function's totals" {
     try std.testing.expectEqual(try nesting.depth(arena, &tree, function.node, decided), deepest);
     // The for's head: the for 1, its line, its level. Its if: if and and,
     // the if one level in 2, and 1, the return in the loop 1; for > if.
-    try std.testing.expectEqual(Sum{ .cyclomatic = 1, .cognitive = 1, .depth = 0, .lines = 1, .nesting = 1, .structures = 1, .base = 0 }, regions[3].sum);
-    try std.testing.expectEqual(Sum{ .cyclomatic = 2, .cognitive = 4, .depth = 1, .lines = 1, .nesting = 2, .structures = 1, .base = 1 }, regions[4].sum);
+    try std.testing.expectEqual(Sum{ .cyclomatic = 1, .cognitive = 1, .depth = 0, .lines = 1, .nesting = 1, .structures = 1, .base = 0, .level = 0 }, regions[3].sum);
+    try std.testing.expectEqual(Sum{ .cyclomatic = 2, .cognitive = 4, .depth = 1, .lines = 1, .nesting = 2, .structures = 1, .base = 1, .level = 1 }, regions[4].sum);
     try std.testing.expectEqual(1, regions[4].level);
     // Two statements on one line: the line goes to the first.
     try std.testing.expectEqual(1, regions[1].sum.lines);
@@ -647,7 +670,7 @@ test "a defer leaves the lines when its block runs on past them" {
 
 test "extracted: the structures as much shallower as the range's outermost sit deep" {
     // A range inside a loop: an if at depth 1 with an if inside, at 2.
-    const range: Sum = .{ .cyclomatic = 2, .cognitive = 2 + 3, .depth = 1 + 2, .lines = 3, .nesting = 3, .structures = 2, .base = 1 };
+    const range: Sum = .{ .cyclomatic = 2, .cognitive = 2 + 3, .depth = 1 + 2, .lines = 3, .nesting = 3, .structures = 2, .base = 1, .level = 1 };
     const e: Extracted = .of(range, .{ .cyclomatic = 10, .cognitive = 20, .lines = 30 });
     try std.testing.expectEqual(3, e.helper.cyclomatic);
     try std.testing.expectEqual(3, e.helper.cognitive);
