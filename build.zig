@@ -59,6 +59,17 @@ pub fn build(b: *std.Build) void {
     b.step("check", "Hold gnarl's own source to complexity.baseline").dependOn(&check.step);
     test_step.dependOn(&check.step);
 
+    // tools/cache_trim.sh, against a scratch repo with a build running and
+    // with none. On a Mac alone, where the script is run by hand: it asks
+    // lsof, which another machine may not have.
+    if (b.graph.host.result.os.tag == .macos) {
+        const trim = b.addSystemCommand(&.{"tools/cache_trim_test.sh"});
+        trim.setCwd(b.path("."));
+        trim.has_side_effects = true;
+        trim.expectExitCode(0);
+        test_step.dependOn(&trim.step);
+    }
+
     // `zig build fmt` writes the source as zig fmt would; `zig build test`
     // fails on a file it would change, so nothing goes in unformatted. The
     // golden fixtures are left as they are.
