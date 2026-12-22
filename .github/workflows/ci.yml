@@ -33,8 +33,8 @@ jobs:
       - name: install zigvet
         env:
           GH_TOKEN: ${{ github.token }}
-          ZIGVET: v0.45.1
-          ZIGVET_SHA256: 21282f2411aeda19bee4434ccc41c69ec44ad575bfa20bcce35d8798579da773
+          ZIGVET: v0.69.0
+          ZIGVET_SHA256: 4ab67fc27dd14350bffeda731603d6f7f7a29c185d4c2508373bba28be7858d5
         run: |
           dir="$RUNNER_TEMP/zigvet"
           gh release download "$ZIGVET" --repo kmoneil/zigvet --pattern zigvet-linux-amd64 --dir "$dir"
@@ -42,14 +42,14 @@ jobs:
           echo "$ZIGVET_SHA256  zigvet-linux-amd64" | sha256sum -c -
           mv zigvet-linux-amd64 zigvet && chmod +x zigvet
           echo "$dir" >> "$GITHUB_PATH"
-      # zigdep, a released binary held to the digest pinned here. There is
-      # no Windows build of it yet, which is one reason it runs in this job,
-      # not in `zig build test`.
+      # zigdep, a released binary held to the digest pinned here. It and
+      # zigvet run in this job and not in `zig build test`, so that the
+      # tests need only Zig, wherever gnarl is built.
       - name: install zigdep
         env:
           GH_TOKEN: ${{ github.token }}
-          ZIGDEP: v0.1.0
-          ZIGDEP_SHA256: dcfc170250561a58f78ea154f42dc0573c1c3e1ba9a9fc55f3a09bcf8fecbbae
+          ZIGDEP: v0.3.1
+          ZIGDEP_SHA256: 73b0b2b81e81c3232d6a0db724078daaaa1b189e14d6d8378a4a7cde04782f3e
         run: |
           dir="$RUNNER_TEMP/zigdep"
           gh release download "$ZIGDEP" --repo kmoneil/zigdep --pattern zigdep-linux-amd64 --dir "$dir"
@@ -74,18 +74,25 @@ jobs:
         with:
           version: 0.17.1
       # The tests, the golden tables, the docs held to the binary, the
-      # formatting, and gnarl held to its own complexity baseline.
+      # formatting, and gnarl held to its own complexity baseline. A test
+      # that hangs is ended and named, and one that needs git fails for
+      # want of it rather than skips.
       - name: zig build test
-        run: zig build test --summary all
+        run: zig build test -Drequire-git --test-timeout 120s --summary all
 
-  # gnarl is built ReleaseFast to measure large trees; ReleaseSafe is how a
-  # package built from source may be.
+  # The binaries a release carries are built safe; the README has a build
+  # from source built fast. The jobs are named as the `main` ruleset names
+  # them.
   release-modes:
-    name: release (${{ matrix.optimize }})
+    name: release (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        optimize: [ReleaseSafe, ReleaseFast]
+        include:
+          - name: ReleaseSafe
+            optimize: safe
+          - name: ReleaseFast
+            optimize: fast
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -94,7 +101,7 @@ jobs:
         with:
           version: 0.17.1
       - name: zig build test
-        run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
+        run: zig build test -Doptimize=${{ matrix.optimize }} -Drequire-git --test-timeout 120s --summary all
 
   # Every binary a release carries, built on every change, so a tag never
   # finds a target that does not build.

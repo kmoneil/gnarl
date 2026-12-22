@@ -77,7 +77,7 @@ lists only what needs attention; `--all` lists everything.
 |---|---|
 | macOS, Linux | `brew install kmoneil/tap/gnarl` |
 | Anywhere | a binary from the [latest release](https://github.com/kmoneil/gnarl/releases/latest) |
-| From source | `zig build -Doptimize=ReleaseFast` with Zig 0.17, which leaves it in `zig-out/bin/` |
+| From source | `zig build -Doptimize=fast` with Zig 0.17, which leaves it in `zig-out/bin/` |
 
 Homebrew moves to each release by itself, after checking every file's
 build provenance. Each release carries a binary for Linux, macOS and
@@ -101,7 +101,7 @@ chmod +x gnarl-darwin-arm64 && mv gnarl-darwin-arm64 /usr/local/bin/gnarl
 A binary downloaded with a browser on macOS is quarantined; clear it with
 `xattr -d com.apple.quarantine gnarl`. `curl` does not set the flag.
 
-The release binaries are built ReleaseSafe, so a bug stops gnarl with a
+The release binaries are built `safe`, so a bug stops gnarl with a
 message rather than letting it print a wrong number, and carry no debug
 info, so that message comes without a symbolized stack trace.
 

@@ -254,5 +254,5 @@ release's checksums:
 
 On a runner with Zig 0.17 it can be built instead:
 `git clone --depth 1 https://github.com/kmoneil/gnarl`, then
-`zig build -Doptimize=ReleaseFast` in it, and its `zig-out/bin` on the
+`zig build -Doptimize=fast` in it, and its `zig-out/bin` on the
 `PATH`.

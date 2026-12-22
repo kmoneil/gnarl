@@ -147,7 +147,7 @@ pub fn rootOf(roots: []const []const u8, path: []const u8) ?[]const u8 {
 /// The files under the directory `dir` that git does not ignore, relative
 /// to it, as git lists them (with `/`). Null when git cannot say (no git,
 /// or not a work tree) and when `dir` is itself ignored.
-fn notIgnored(arena: Allocator, io: Io, base: Io.Dir, dir: []const u8) Allocator.Error!?[]const []const u8 {
+fn notIgnored(arena: Allocator, io: Io, base: Io.Dir, dir: []const u8) (Allocator.Error || Io.Cancelable)!?[]const []const u8 {
     // The current directory's handle is not one a child can change to:
     // it inherits it instead.
     const cwd: std.process.Child.Cwd = if (base.handle == Io.Dir.cwd().handle) .inherit else .{ .dir = base };
@@ -156,7 +156,7 @@ fn notIgnored(arena: Allocator, io: Io, base: Io.Dir, dir: []const u8) Allocator
         .argv = &.{ "git", "-C", dir, "check-ignore", "-q", "." },
         .cwd = cwd,
     }) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
+        error.OutOfMemory, error.Canceled => |e| return e,
         else => return null,
     };
     switch (ignored.term) {
@@ -167,7 +167,7 @@ fn notIgnored(arena: Allocator, io: Io, base: Io.Dir, dir: []const u8) Allocator
         .argv = &.{ "git", "-C", dir, "ls-files", "--cached", "--others", "--exclude-standard", "-z" },
         .cwd = cwd,
     }) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
+        error.OutOfMemory, error.Canceled => |e| return e,
         else => return null,
     };
     switch (listing.term) {
@@ -223,6 +223,14 @@ fn skipDir(name: []const u8) bool {
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+/// For the tests: skips the one that calls it when there is no git to run,
+/// or fails it under `-Drequire-git`.
+pub fn needGit(arena: Allocator, io: Io) !void {
+    const missing = if (@import("test_options").require_git) error.GitIsMissing else error.SkipZigTest;
+    const git = std.process.run(arena, io, .{ .argv = &.{ "git", "--version" } }) catch return missing;
+    if (git.term != .exited or git.term.exited != 0) return missing;
 }
 
 test "collect: .zig files under a directory, skipping build output and hidden files and dirs" {
@@ -308,9 +316,7 @@ test "collect: in a git work tree, what git ignores is left out; named outright,
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // The test needs git; without it there is nothing to ask.
-    const git = std.process.run(arena, io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
-    if (git.term != .exited or git.term.exited != 0) return error.SkipZigTest;
+    try needGit(arena, io);
 
     try tmp.dir.createDirPath(io, "proj");
     for ([_][2][]const u8{

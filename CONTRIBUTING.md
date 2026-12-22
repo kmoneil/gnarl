@@ -12,8 +12,9 @@ zig build test -Dupdate     # rewrite the golden tables after a deliberate rule 
 
 `zig build test` runs the unit tests and the golden tables, checks the
 formatting, and holds gnarl to its own complexity baseline. Pull requests
-to `main` need it green on Linux, macOS and Windows, in Debug, ReleaseSafe
-and ReleaseFast, and `zig build lint` clean.
+to `main` need it green on Linux, macOS and Windows, built `debug`, `safe`
+and `fast`, and `zig build lint` clean. A test that needs git skips
+without it; `-Drequire-git`, which CI gives, fails it.
 
 Zig keeps every build in `.zig-cache` and never trims it, so a few days
 of work can leave tens of GB there. `tools/cache_trim.sh` empties it

@@ -629,10 +629,10 @@ const Held = struct {
 
 /// The baseline in the file `named`, or in complexity.baseline if there
 /// is one. `failed` when the file cannot be used: why is said in `said`.
-fn loadBaseline(arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u8, said: *messages.Messages) std.mem.Allocator.Error!union(enum) { none, held: Held, failed } {
+fn loadBaseline(arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u8, said: *messages.Messages) (std.mem.Allocator.Error || Io.Cancelable)!union(enum) { none, held: Held, failed } {
     const path = named orelse baseline.default_path;
     const text = dir.readFileAlloc(io, path, arena, .limited(1 << 28)) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
+        error.OutOfMemory, error.Canceled => |e| return e,
         else => {
             if (err == error.FileNotFound and named == null) return .none;
             try said.fail(path, "{t}", .{err});
@@ -882,10 +882,10 @@ fn contains(items: []const []const u8, item: []const u8) bool {
 /// The configuration in the file `named`, or in complexity.zon if there is
 /// one, or the defaults. Null when the file cannot be used: why is said in
 /// `said`.
-fn loadConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u8, said: *messages.Messages) std.mem.Allocator.Error!?config.Config {
+fn loadConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u8, said: *messages.Messages) (std.mem.Allocator.Error || Io.Cancelable)!?config.Config {
     const path = named orelse config.default_path;
     const source = dir.readFileAllocOptions(io, path, arena, .limited(1 << 20), .of(u8), 0) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
+        error.OutOfMemory, error.Canceled => |e| return e,
         else => {
             if (err == error.FileNotFound and named == null) return .{};
             try said.fail(path, "{t}", .{err});
@@ -1359,8 +1359,7 @@ test "in a git work tree, what git ignores is not read; --no-ignore reads it" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const git = std.process.run(arena, io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
-    if (git.term != .exited or git.term.exited != 0) return error.SkipZigTest;
+    try walk.needGit(arena, io);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1783,8 +1782,7 @@ test "--diff: the functions a change touched, before and after, worse first" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const git_there = std.process.run(arena, io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
-    if (git_there.term != .exited or git_there.term.exited != 0) return error.SkipZigTest;
+    try walk.needGit(arena, io);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
