@@ -54,11 +54,13 @@ if [ "$kb" -le $((cap * 1048576)) ]; then
 fi
 
 # A zig, a maker, or a binary the cache holds, whose working directory
-# or command line is in the repo.
+# or command line is in the repo. pgrep exits 1 when it finds nothing,
+# and `set -e` holds in here too: without the `|| true`, no compile
+# running would end the search before it asked for the maker.
 for pid in $({
-    pgrep -x zig
-    pgrep -x maker
-    pgrep -f '\.zig-cache/o/'
+    pgrep -x zig || true
+    pgrep -x maker || true
+    pgrep -f '\.zig-cache/o/' || true
 } 2>/dev/null | sort -u); do
     cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
     cmd=$(ps -o command= -p "$pid" 2>/dev/null || true)
