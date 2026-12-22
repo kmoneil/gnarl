@@ -91,38 +91,29 @@ fn text(tree: *const Ast, node: Node.Index) []const u8 {
 /// function is declared in, or a `*` or `?` of it. A slice of it, or a
 /// `[*]`, is a list of them: input, not the one the function is of.
 fn isSelf(tree: *const Ast, type_expr: Node.Index, function: functions.Function) bool {
-    var base = type_expr;
-    while (true) switch (tree.nodeTag(base)) {
-        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
-            const pointer = tree.fullPtrType(base).?;
-            if (pointer.size != .one) return false;
-            base = pointer.ast.child_type;
-        },
-        .optional_type => base = tree.nodeData(base).node,
-        else => break,
-    };
-    if (isThis(tree, base)) return true;
+    const base = pastPointers(tree, type_expr) orelse return false;
+    if (functions.isThis(tree, base)) return true;
     if (tree.nodeTag(base) != .identifier) return false;
     const name = tree.tokenSlice(tree.nodeMainToken(base));
     if (function.container_name) |token| {
         if (std.mem.eql(u8, name, tree.tokenSlice(token))) return true;
     }
-    // A name the container gives `@This()`, as `const Self = @This();`.
-    var buffer: [2]Node.Index = undefined;
-    const members = if (function.container == .root) tree.rootDecls() else tree.fullContainerDecl(&buffer, function.container).?.ast.members;
-    for (members) |member| {
-        const decl = tree.fullVarDecl(member) orelse continue;
-        const init = decl.ast.init_node.unwrap() orelse continue;
-        if (isThis(tree, init) and std.mem.eql(u8, name, tree.tokenSlice(decl.ast.mut_token + 1))) return true;
-    }
+    for (function.this_names) |token| if (std.mem.eql(u8, name, tree.tokenSlice(token))) return true;
     return false;
 }
 
-/// Whether `node` is `@This()`.
-fn isThis(tree: *const Ast, node: Node.Index) bool {
-    return switch (tree.nodeTag(node)) {
-        .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@This"),
-        else => false,
+/// What `type_expr` is past any `*` and `?`, or null when one of them is a
+/// slice or a pointer to many.
+fn pastPointers(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
+    var base = type_expr;
+    while (true) switch (tree.nodeTag(base)) {
+        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+            const pointer = tree.fullPtrType(base).?;
+            if (pointer.size != .one) return null;
+            base = pointer.ast.child_type;
+        },
+        .optional_type => base = tree.nodeData(base).node,
+        else => return base,
     };
 }
 

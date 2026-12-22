@@ -39,6 +39,9 @@ pub const Function = struct {
     container: Node.Index,
     /// The name a `const` or `var` gives that container, if one does.
     container_name: ?Ast.TokenIndex,
+    /// The names that container gives `@This()`, as `const Self =
+    /// @This();` does: one list for all its functions.
+    this_names: []const Ast.TokenIndex,
 };
 
 /// One link in the chain of names from a node up to the file.
@@ -53,9 +56,11 @@ const Scope = struct {
 const Item = struct {
     node: Node.Index,
     scope: u32,
-    /// The container it is in, and the name given that container.
+    /// The container it is in, the name given that container, and those it
+    /// gives `@This()`.
     container: Node.Index,
     container_name: ?Ast.TokenIndex,
+    this_names: []const Ast.TokenIndex,
     /// The name the `const` or `var` it is part of gives it, if it is one's
     /// type or value.
     given_name: ?Ast.TokenIndex,
@@ -72,7 +77,14 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
     // runs out of call stack.
     var stack: std.ArrayList(Item) = .empty;
     var kids: std.ArrayList(Node.Index) = .empty;
-    try stack.append(arena, .{ .node = .root, .scope = 0, .container = .root, .container_name = null, .given_name = null });
+    try stack.append(arena, .{
+        .node = .root,
+        .scope = 0,
+        .container = .root,
+        .container_name = null,
+        .this_names = try thisNames(arena, tree, tree.rootDecls()),
+        .given_name = null,
+    });
     while (stack.pop()) |item| {
         var scope = item.scope;
         if (givesName(tree, item.node)) {
@@ -87,14 +99,17 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
                 .column = 0,
                 .container = item.container,
                 .container_name = item.container_name,
+                .this_names = item.this_names,
             });
         }
         var next = item;
         next.scope = scope;
         next.given_name = null;
         if (children.isContainer(tree.nodeTag(item.node))) {
+            var buffer: [2]Node.Index = undefined;
             next.container = item.node;
             next.container_name = item.given_name;
+            next.this_names = try thisNames(arena, tree, tree.fullContainerDecl(&buffer, item.node).?.ast.members);
         }
         if (tree.fullVarDecl(item.node) != null) next.given_name = nameToken(tree, item.node);
         kids.clearRetainingCapacity();
@@ -108,6 +123,25 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
     std.mem.sort(Function, found.items, {}, before);
     locate(tree, found.items);
     return found.items;
+}
+
+/// The names `members`, a container's, give `@This()`.
+fn thisNames(arena: Allocator, tree: *const Ast, members: []const Node.Index) Allocator.Error![]const Ast.TokenIndex {
+    var names: std.ArrayList(Ast.TokenIndex) = .empty;
+    for (members) |member| {
+        const decl = tree.fullVarDecl(member) orelse continue;
+        const init = decl.ast.init_node.unwrap() orelse continue;
+        if (isThis(tree, init)) try names.append(arena, decl.ast.mut_token + 1);
+    }
+    return names.items;
+}
+
+/// Whether `node` is `@This()`.
+pub fn isThis(tree: *const Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@This"),
+        else => false,
+    };
 }
 
 fn before(_: void, a: Function, b: Function) bool {
@@ -347,6 +381,46 @@ test "list: a field or a variable gives its name, a parameter does not" {
         \\8:39: local.j
         \\
     );
+}
+
+test "list: the names a container gives @This() are found once, and its functions share them" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try Ast.parse(arena,
+        \\const File = @This();
+        \\fn a(f: *File) void {}
+        \\fn b(f: *File) void {}
+        \\const S = struct {
+        \\    const Self = @This();
+        \\    const Other = u8;
+        \\    const Me = @This();
+        \\    fn c(s: Self) void {}
+        \\    fn d(s: Me) void {}
+        \\    const None = struct {
+        \\        fn e() void {}
+        \\    };
+        \\};
+    , .{});
+    try std.testing.expectEqual(0, tree.errors.len);
+    const listed = try list(arena, &tree);
+    var got: std.ArrayList(u8) = .empty;
+    for (listed) |function| {
+        try got.appendSlice(arena, function.name);
+        for (function.this_names) |token| try got.print(arena, " {s}", .{tree.tokenSlice(token)});
+        try got.append(arena, '\n');
+    }
+    try std.testing.expectEqualStrings(
+        \\a File
+        \\b File
+        \\S.c Self Me
+        \\S.d Self Me
+        \\S.None.e
+        \\
+    , got.items);
+    // One list, not one each: a file of many functions is read once.
+    try std.testing.expectEqual(listed[0].this_names.ptr, listed[1].this_names.ptr);
+    try std.testing.expectEqual(listed[2].this_names.ptr, listed[3].this_names.ptr);
 }
 
 test "list: test blocks, and what is declared in them" {
