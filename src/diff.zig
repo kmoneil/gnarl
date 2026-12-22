@@ -750,13 +750,9 @@ fn writeDelimited(w: *Writer, kind: formats.Delimited, touched: []const Touched)
 /// A row's last two fields: the limits it is over, as `metric:level:limit`
 /// each, and where it came from, as `path:line`.
 fn writeOverFrom(w: *Writer, kind: formats.Delimited, t: Touched) Writer.Error!void {
-    var buffer: [256]u8 = undefined;
-    var over: Writer = .fixed(&buffer);
-    for (t.trips, 0..) |trip, i| over.print("{s}{t}:{t}:{d}", .{ if (i == 0) "" else " ", trip.metric, trip.level, trip.limit }) catch unreachable;
-    try formats.field(w, kind, false, over.buffered());
+    try formats.fieldPrint(w, kind, false, "{f}", .{thresholds.TripList{ .trips = t.trips }});
     if (t.from) |f| {
-        var place: [1024]u8 = undefined;
-        try formats.field(w, kind, false, std.mem.print(&place, "{s}:{d}", .{ f.path, f.line }) catch f.path);
+        try formats.fieldPrint(w, kind, false, "{s}:{d}", .{ f.path, f.line });
     } else try formats.field(w, kind, false, "");
     try formats.field(w, kind, false, if (t.dispatch) "true" else "false");
 }
@@ -905,6 +901,22 @@ test "pairMoves: moved as it was, moved and changed, and what has no one partner
     var moved = touched[touched.len - 1];
     moved.trips = &.{.{ .metric = .cyclomatic, .level = .critical, .limit = 15 }};
     try std.testing.expectEqual(0, countCritical(&.{moved}));
+}
+
+test "write: csv and tsv hold where a function moved from, however long the path" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep: [1600]u8 = @splat('d');
+    const long = &deep ++ "/a.zig";
+    const now: Values = .{ .cyclomatic = 1, .cognitive = 0, .lines = 1, .nesting = 0, .params = 0, .params_weighted = 0 };
+    const moved: Touched = .{ .path = "b.zig", .line = 1, .name = "f", .kind = .@"fn", .class = .normal, .change = .moved, .before = now, .after = now, .trips = &.{}, .dispatch = false, .from = .{ .path = long, .line = 17 } };
+    for ([_]report.Format{ .csv, .tsv }) |format| {
+        var out: Writer.Allocating = .init(arena);
+        try write(&out.writer, format, &.{moved}, .{ .version = "0.0.0", .ref = "HEAD", .files = 2, .classes = .defaults, .messages = &.{} });
+        const rows = try formats.readDelimited(arena, if (format == .csv) .csv else .tsv, out.written());
+        try std.testing.expectEqualStrings(long ++ ":17", rows[1][19]);
+    }
 }
 
 test "write: a flat dispatch's cyclomatic is marked dispatch, not ! or !!" {

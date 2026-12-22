@@ -260,10 +260,7 @@ fn writeDelimited(w: *Writer, kind: formats.Delimited, files: []const File) Writ
         try formats.fieldInt(w, kind, false, f.fanOut());
         try formats.fieldInt(w, kind, false, f.fanIn());
         inline for (.{ "imports", "imported_by", "modules" }) |name| {
-            var buffer: [4096]u8 = undefined;
-            var joined: Writer = .fixed(&buffer);
-            for (@field(f, name), 0..) |item, i| joined.print("{s}{s}", .{ if (i == 0) "" else " ", item }) catch break;
-            try formats.field(w, kind, false, joined.buffered());
+            try formats.fieldPrint(w, kind, false, "{f}", .{formats.Spaced{ .items = @field(f, name) }});
         }
         try formats.field(w, kind, false, @tagName(f.class));
         try formats.field(w, kind, false, f.glob orelse "");
@@ -302,6 +299,26 @@ test "of: files relative to the importer, each once; modules apart" {
     try std.testing.expectEqual(2, f.modules.len);
     try std.testing.expectEqualStrings("build_options", f.modules[0]);
     try std.testing.expectEqualStrings("std", f.modules[1]);
+}
+
+test "write: csv and tsv hold every importer, however many" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = try arena.alloc(File, 301);
+    for (files[1..], 1..) |*f, i| f.* = .{ .path = try arena.print("src/some/deep/directory/f{d}.zig", .{i}), .imports = &.{"std.zig"}, .modules = &.{} };
+    files[0] = .{ .path = "std.zig", .imports = &.{}, .modules = &.{} };
+    try link(arena, files);
+    sort(files);
+    for ([_]report.Format{ .csv, .tsv }) |format| {
+        var out: Writer.Allocating = .init(arena);
+        try write(&out.writer, format, files, .{ .version = "0.0.0" });
+        const row = (try formats.readDelimited(arena, if (format == .csv) .csv else .tsv, out.written()))[1];
+        try std.testing.expectEqualStrings("std.zig", row[0]);
+        try std.testing.expectEqualStrings("300", row[2]);
+        try std.testing.expectEqual(299, std.mem.countScalar(u8, row[4], ' '));
+        try std.testing.expect(std.mem.endsWith(u8, row[4], ".zig"));
+    }
 }
 
 test "link and sort: fan-in from the files read, the most coupled first" {

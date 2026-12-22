@@ -348,10 +348,7 @@ fn writeDelimited(w: *Writer, kind: formats.Delimited, rows: []const Row) Writer
         inline for (comptime std.enums.values(Metric)) |metric| {
             try formats.fieldInt(w, kind, false, @field(row, @tagName(metric)));
         }
-        var buffer: [256]u8 = undefined;
-        var over: Writer = .fixed(&buffer);
-        for (row.trips, 0..) |trip, i| over.print("{s}{t}:{t}:{d}", .{ if (i == 0) "" else " ", trip.metric, trip.level, trip.limit }) catch unreachable;
-        try formats.field(w, kind, false, over.buffered());
+        try formats.fieldPrint(w, kind, false, "{f}", .{thresholds.TripList{ .trips = row.trips }});
         try formats.field(w, kind, false, if (row.dispatch) "true" else "false");
         try w.writeByte('\n');
     }

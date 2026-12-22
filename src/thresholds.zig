@@ -160,6 +160,16 @@ pub const Trip = struct {
     limit: u32,
 };
 
+/// The limits passed as csv and tsv write them: `metric:level:limit` each,
+/// separated by spaces.
+pub const TripList = struct {
+    trips: []const Trip,
+
+    pub fn format(l: TripList, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (l.trips, 0..) |trip, i| try w.print("{s}{t}:{t}:{d}", .{ if (i == 0) "" else " ", trip.metric, trip.level, trip.limit });
+    }
+};
+
 test "over: the worst limit passed, and only past it" {
     const t = Classes.defaults.normal;
     try std.testing.expectEqual(null, t.over(.cyclomatic, 10));
