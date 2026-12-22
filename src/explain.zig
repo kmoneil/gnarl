@@ -35,7 +35,27 @@ pub const Selector = select.Selector;
 
 pub const Branch = struct { line: u32, column: u32, construct: []const u8, adds: u32, why: []const u8 };
 /// `depth` is how much of `adds` is for the levels the construct sits in.
-pub const Cost = struct { line: u32, column: u32, construct: []const u8, adds: u32, depth: u32, why: []const u8 };
+pub const Cost = struct {
+    line: u32,
+    column: u32,
+    construct: []const u8,
+    adds: u32,
+    depth: u32,
+    why: []const u8,
+
+    /// How much of it is for its depth, and why it costs what it does,
+    /// when its kind does not say.
+    const Reason = struct {
+        cost: Cost,
+
+        pub fn format(r: Reason, w: *Writer) Writer.Error!void {
+            const c = r.cost;
+            if (c.depth > 0) try w.print("{d} for its depth", .{c.depth});
+            if (c.depth > 0 and c.why.len > 0) try w.writeAll("; ");
+            try w.writeAll(c.why);
+        }
+    };
+};
 pub const Level = struct { line: u32, column: u32, construct: []const u8, level: u32 };
 /// A decision made at compile time, which opens no level.
 pub const Decided = struct { line: u32, column: u32, construct: []const u8, why: []const u8 };
@@ -93,6 +113,27 @@ pub const TestCode = struct {
     /// The lines test code uses the function, or `in`, at, each once;
     /// none when `in` is a test block.
     used_at: []const u32,
+
+    /// What makes a function test code, as a clause.
+    pub fn format(t: TestCode, w: *Writer) Writer.Error!void {
+        if (t.in) |in| {
+            try w.print("declared in {s} at line {d}", .{ in.name, in.line });
+            if (t.used_at.len == 0) return;
+            try w.writeAll(", which only test code uses, at ");
+        } else {
+            try w.writeAll("only test code uses it, at ");
+        }
+        try w.writeAll(if (t.used_at.len == 1) "line " else "lines ");
+        const shown = @min(t.used_at.len, uses_shown);
+        for (t.used_at[0..shown], 0..) |line, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.print("{d}", .{line});
+        }
+        if (t.used_at.len > shown) try w.print(" and {d} more", .{t.used_at.len - shown});
+    }
+
+    /// The lines of a use shown before `and 3 more`.
+    const uses_shown = 5;
 };
 
 /// The comptime tally of `function`, its places as lines and columns, its
@@ -716,33 +757,19 @@ fn writeDelimited(w: *Writer, kind: formats.Delimited, explanations: []const Exp
     try formats.header(w, kind, &delimited_columns);
     for (explanations) |e| {
         const row: Item = .{ .w = w, .kind = kind, .e = e };
-        if (e.test_code) |t| {
-            var buffer: [512]u8 = undefined;
-            var why: Writer = .fixed(&buffer);
-            writeTestCode(&why, t) catch {};
-            try row.put("test_code", "", "", 0, why.buffered());
-        }
+        if (e.test_code) |t| try row.put("test_code", "", "", 0, t);
         try row.put("cyclomatic", "total", "", e.cyclomatic.value, "");
         if (e.dispatch) try row.put("cyclomatic", "dispatch", "", 0, "a flat dispatch: its cognitive is within its warning, so no limit holds its cyclomatic");
         try row.put("cyclomatic", "base", "", 1, "");
         for (e.cyclomatic.branches) |b| try row.putAt("cyclomatic", b.construct, b.line, b.column, b.adds, b.why);
         try row.put("cognitive", "total", "", e.cognitive.value, "");
-        for (e.cognitive.costs) |c| {
-            var buffer: [256]u8 = undefined;
-            var why: Writer = .fixed(&buffer);
-            writeReason(&why, c) catch {};
-            try row.putAt("cognitive", c.construct, c.line, c.column, c.adds, why.buffered());
-        }
+        for (e.cognitive.costs) |c| try row.putAt("cognitive", c.construct, c.line, c.column, c.adds, Cost.Reason{ .cost = c });
         try putNesting(row, e);
         try row.put("lines", "total", "", e.lines.value, "");
         inline for (.{ "span", "blank", "comment", "closer", "nested", "returned" }) |field| try row.put("lines", field, "", @field(e.lines, field), "");
         try row.put("params", "total", "", e.params.value, "");
         try row.put("params", "weighted", "", e.params.weighted, "");
-        for (e.params.each) |p| {
-            var buffer: [512]u8 = undefined;
-            const item = std.mem.print(&buffer, "{s}: {s}", .{ p.name, p.type }) catch p.name;
-            try row.put("params", item, "", p.weight, p.why);
-        }
+        for (e.params.each) |p| try row.put("params", Typed{ .param = p }, "", p.weight, p.why);
         try putTally(row, e);
         try putRegions(row, e);
     }
@@ -1058,25 +1085,40 @@ fn writeLeaving(w: *Writer, leaving: []const Leaving) Writer.Error!void {
     for (leaving, 0..) |l, i| try w.print("{s}{s} at {d}:{d}", .{ if (i == 0) "" else ", ", l.construct, l.line, l.column });
 }
 
+/// A parameter as its row's item: `name: type`.
+const Typed = struct {
+    param: params.Param,
+
+    pub fn format(t: Typed, w: *Writer) Writer.Error!void {
+        try w.print("{s}: {s}", .{ t.param.name, t.param.type });
+    }
+};
+
 /// One row of the csv or tsv explanation, for `writeDelimited`.
 const Item = struct {
     w: *Writer,
     kind: formats.Delimited,
     e: Explanation,
 
-    fn put(r: Item, metric: []const u8, item: []const u8, at: []const u8, value: u32, why: []const u8) Writer.Error!void {
+    /// `item` and `why` are each a string, or what prints as one with
+    /// `{f}`.
+    fn put(r: Item, metric: []const u8, item: anytype, at: []const u8, value: u32, why: anytype) Writer.Error!void {
         try formats.field(r.w, r.kind, true, r.e.path);
         try formats.fieldInt(r.w, r.kind, false, r.e.line);
         try formats.field(r.w, r.kind, false, r.e.name);
         try formats.field(r.w, r.kind, false, metric);
-        try formats.field(r.w, r.kind, false, item);
+        try r.any(item);
         try formats.field(r.w, r.kind, false, at);
         try formats.fieldInt(r.w, r.kind, false, value);
-        try formats.field(r.w, r.kind, false, why);
+        try r.any(why);
         try r.w.writeByte('\n');
     }
 
-    fn putAt(r: Item, metric: []const u8, item: []const u8, line: u32, column: u32, value: u32, why: []const u8) Writer.Error!void {
+    fn any(r: Item, value: anytype) Writer.Error!void {
+        try formats.fieldPrint(r.w, r.kind, false, if (@typeInfo(@TypeOf(value)) == .@"struct") "{f}" else "{s}", .{value});
+    }
+
+    fn putAt(r: Item, metric: []const u8, item: []const u8, line: u32, column: u32, value: u32, why: anytype) Writer.Error!void {
         var buffer: [24]u8 = undefined;
         try r.put(metric, item, std.mem.print(&buffer, "{d}:{d}", .{ line, column }) catch unreachable, value, why);
     }
@@ -1087,31 +1129,7 @@ const Item = struct {
 /// lines 40, 52`.
 fn writeClass(w: *Writer, e: Explanation) Writer.Error!void {
     try w.writeAll(e.class.text());
-    if (e.test_code) |t| {
-        try w.writeAll(": ");
-        try writeTestCode(w, t);
-    }
-}
-
-/// The lines of a use shown before `and 3 more`.
-const uses_shown = 5;
-
-/// What makes a function test code, as a clause.
-fn writeTestCode(w: *Writer, t: TestCode) Writer.Error!void {
-    if (t.in) |in| {
-        try w.print("declared in {s} at line {d}", .{ in.name, in.line });
-        if (t.used_at.len == 0) return;
-        try w.writeAll(", which only test code uses, at ");
-    } else {
-        try w.writeAll("only test code uses it, at ");
-    }
-    try w.writeAll(if (t.used_at.len == 1) "line " else "lines ");
-    const shown = @min(t.used_at.len, uses_shown);
-    for (t.used_at[0..shown], 0..) |line, i| {
-        if (i > 0) try w.writeAll(", ");
-        try w.print("{d}", .{line});
-    }
-    if (t.used_at.len > shown) try w.print(" and {d} more", .{t.used_at.len - shown});
+    if (e.test_code) |t| try w.print(": {f}", .{t});
 }
 
 /// `, over the warning limit (10)` for a metric over one, else nothing.
@@ -1214,18 +1232,9 @@ fn writeCognitiveText(w: *Writer, e: Explanation, ws: Widths) Writer.Error!void 
         try ws.writeRow(w, c.line, c.column, c.construct);
         try w.print("+{d}", .{c.adds});
         if (c.depth > 0 or c.why.len > 0) try w.writeAll("  ");
-        try writeReason(w, c);
-        try w.writeByte('\n');
+        try w.print("{f}\n", .{Cost.Reason{ .cost = c }});
     };
     try writeNotCounted(w, e.cognitive.costs, .text, "adds nothing");
-}
-
-/// How much of a cognitive cost is for its depth, and why it costs what it
-/// does, when its kind does not say.
-fn writeReason(w: *Writer, c: Cost) Writer.Error!void {
-    if (c.depth > 0) try w.print("{d} for its depth", .{c.depth});
-    if (c.depth > 0 and c.why.len > 0) try w.writeAll("; ");
-    try w.writeAll(c.why);
 }
 
 /// How many of the constructs listed (branches or costs) add something.
@@ -1339,9 +1348,7 @@ fn writeCognitiveMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     } else {
         try w.writeAll(": the sum of these.\n\n| at | construct | adds | why |\n| --- | --- | ---: | --- |\n");
         for (e.cognitive.costs) |c| if (c.adds > 0) {
-            try w.print("| {d}:{d} | `{s}` | {d} | ", .{ c.line, c.column, c.construct, c.adds });
-            try writeReason(w, c);
-            try w.writeAll(" |\n");
+            try w.print("| {d}:{d} | `{s}` | {d} | {f} |\n", .{ c.line, c.column, c.construct, c.adds, Cost.Reason{ .cost = c } });
         };
     }
     try writeNotCounted(w, e.cognitive.costs, .md, "adds nothing");
@@ -1363,9 +1370,15 @@ const sample =
 ;
 
 /// Explains what `texts` select in `sample`, read as `a.zig`.
-fn explainSample(arena: Allocator, texts: []const []const u8) !struct { explanations: []const Explanation, all_found: bool } {
+fn explainSample(arena: Allocator, texts: []const []const u8) !Explained {
+    return explainSource(arena, sample, texts);
+}
+
+const Explained = struct { explanations: []const Explanation, all_found: bool };
+
+fn explainSource(arena: Allocator, source: [:0]const u8, texts: []const []const u8) !Explained {
     const gpa = std.testing.allocator;
-    var tree = try Ast.parse(gpa, sample, .{});
+    var tree = try Ast.parse(gpa, source, .{});
     defer tree.deinit(gpa);
     var search: Search = try .init(arena, texts);
     try search.file(arena, arena, "a.zig", &tree, .normal, .defaults);
@@ -1738,6 +1751,30 @@ test "write: what makes a function test code, in every format" {
             std.debug.print("{t}: no {s} in:\n{s}\n", .{ case[0], case[1], out.written() });
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "write: csv and tsv hold a long name and a long parameter type whole" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name: [800]u8 = @splat('n');
+    const field: [600]u8 = @splat('a');
+    const e = (try explainSource(arena, "test \"" ++ name ++ "\" {\n    const S = struct {\n        fn f(x: struct { " ++ field ++ ": u8 }) void {\n            _ = x;\n        }\n    };\n    _ = S;\n}\n", &.{"f"})).explanations[0];
+    for ([_]formats.Delimited{ .csv, .tsv }) |kind| {
+        var out: Writer.Allocating = .init(arena);
+        try writeDelimited(&out.writer, kind, &.{e});
+        var seen: usize = 0;
+        for (try formats.readDelimited(arena, kind, out.written())) |row| {
+            if (std.mem.eql(u8, row[3], "test_code")) {
+                try std.testing.expectEqualStrings("declared in test \"" ++ name ++ "\" at line 1", row[7]);
+                seen += 1;
+            } else if (std.mem.startsWith(u8, row[4], "x")) {
+                try std.testing.expectEqualStrings("x: struct { " ++ field ++ ": u8 }", row[4]);
+                seen += 1;
+            }
+        }
+        try std.testing.expectEqual(2, seen);
     }
 }
 

@@ -63,32 +63,86 @@ pub const Delimited = enum { csv, tsv };
 
 /// One field of a row: a separator first unless it is the row's first.
 pub fn field(w: *Writer, kind: Delimited, first: bool, value: []const u8) Writer.Error!void {
-    if (!first) try w.writeByte(if (kind == .csv) ',' else '\t');
-    switch (kind) {
-        .csv => {
-            if (std.mem.findAny(u8, value, ",\"\r\n") == null) return w.writeAll(value);
-            try w.writeByte('"');
-            for (value) |c| {
-                if (c == '"') try w.writeByte('"');
-                try w.writeByte(c);
-            }
-            try w.writeByte('"');
-        },
-        .tsv => for (value) |c| switch (c) {
-            '\t' => try w.writeAll("\\t"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\\' => try w.writeAll("\\\\"),
-            else => try w.writeByte(c),
-        },
-    }
+    try fieldPrint(w, kind, first, "{s}", .{value});
 }
 
 pub fn fieldInt(w: *Writer, kind: Delimited, first: bool, value: u64) Writer.Error!void {
-    // A u64 is at most 20 digits.
-    var buffer: [20]u8 = undefined;
-    try field(w, kind, first, std.mem.print(&buffer, "{d}", .{value}) catch unreachable);
+    try fieldPrint(w, kind, first, "{d}", .{value});
 }
+
+/// One field whose value is what `fmt` prints of `args`, however long:
+/// each piece is escaped as it is printed, and none is held.
+pub fn fieldPrint(w: *Writer, kind: Delimited, first: bool, comptime fmt: []const u8, args: anytype) Writer.Error!void {
+    if (!first) try w.writeByte(if (kind == .csv) ',' else '\t');
+    const quoted = kind == .csv and try needsQuotes(fmt, args);
+    if (quoted) try w.writeByte('"');
+    var pieces: Pieces = .{ .out = w, .kind = kind };
+    try pieces.writer.print(fmt, args);
+    if (quoted) try w.writeByte('"');
+}
+
+/// Whether a csv field printed so holds what only a quoted one may.
+fn needsQuotes(comptime fmt: []const u8, args: anytype) Writer.Error!bool {
+    var pieces: Pieces = .{ .out = null, .kind = .csv };
+    try pieces.writer.print(fmt, args);
+    return pieces.special;
+}
+
+/// A writer that passes what it is given on to `out`, escaped as the
+/// inside of a `kind` field. With no `out`, it only looks.
+const Pieces = struct {
+    out: ?*Writer,
+    kind: Delimited,
+    /// Whether anything written needs a csv field to be quoted.
+    special: bool = false,
+    /// No buffer, so every byte written is passed on at once.
+    writer: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const p: *Pieces = @alignCast(@fieldParentPtr("writer", w));
+        const last = data[data.len - 1];
+        var n = last.len * splat;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try p.pass(bytes);
+            n += bytes.len;
+        }
+        for (0..splat) |_| try p.pass(last);
+        return n;
+    }
+
+    fn pass(p: *Pieces, bytes: []const u8) Writer.Error!void {
+        const out = p.out orelse {
+            p.special = p.special or std.mem.findAny(u8, bytes, ",\"\r\n") != null;
+            return;
+        };
+        for (bytes) |c| switch (p.kind) {
+            .csv => if (c == '"') try out.writeAll("\"\"") else try out.writeByte(c),
+            .tsv => try tsvByte(out, c),
+        };
+    }
+};
+
+fn tsvByte(w: *Writer, c: u8) Writer.Error!void {
+    switch (c) {
+        '\t' => try w.writeAll("\\t"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\\' => try w.writeAll("\\\\"),
+        else => try w.writeByte(c),
+    }
+}
+
+/// `items`, separated by spaces: a list in one field.
+pub const Spaced = struct {
+    items: []const []const u8,
+
+    pub fn format(s: Spaced, w: *Writer) Writer.Error!void {
+        for (s.items, 0..) |item, i| {
+            if (i > 0) try w.writeByte(' ');
+            try w.writeAll(item);
+        }
+    }
+};
 
 /// The header row: `names`, then the newline.
 pub fn header(w: *Writer, kind: Delimited, names: []const []const u8) Writer.Error!void {
@@ -325,6 +379,29 @@ test "field: csv quotes only when it must, tsv escapes; both read back" {
     var out: Writer.Allocating = .init(arena);
     try header(&out.writer, .csv, &values);
     try std.testing.expectEqualStrings("plain,\"a,b\",\"say \"\"hi\"\"\",\"two\nlines\",tab\there,back\\slash\n", out.written());
+}
+
+test "fieldPrint: a field in pieces reads back as if it were one, whatever its length" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var items: std.ArrayList([]const u8) = .empty;
+    // The one byte that calls for quotes comes last, after 6 KB.
+    for (0..600) |i| try items.append(arena, try arena.print("src/f{d}.zig", .{i}));
+    try items.append(arena, "a\t\"b\",c.zig");
+    const list: Spaced = .{ .items = items.items };
+    for ([_]Delimited{ .csv, .tsv }) |kind| {
+        var out: Writer.Allocating = .init(arena);
+        try fieldPrint(&out.writer, kind, true, "{f}", .{list});
+        try fieldPrint(&out.writer, kind, false, "{s}:{d: >4}", .{ "x", 12 });
+        try fieldInt(&out.writer, kind, false, std.math.maxInt(u64));
+        try out.writer.writeByte('\n');
+        const rows = try readDelimited(arena, kind, out.written());
+        try std.testing.expectEqual(3, rows[0].len);
+        try std.testing.expectEqualStrings(try std.mem.join(arena, " ", items.items), rows[0][0]);
+        try std.testing.expectEqualStrings("x:  12", rows[0][1]);
+        try std.testing.expectEqualStrings("18446744073709551615", rows[0][2]);
+    }
 }
 
 test "readXml: an element left open, or closed out of order, is an error" {
