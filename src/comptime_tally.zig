@@ -3,7 +3,8 @@
 //!
 //! Counted, each where it is: a `comptime` block or expression, an
 //! `inline for` or `inline while`, an `inline` switch prong, a reflection
-//! builtin (`@typeInfo`, `@Type`, `@hasDecl`, `@hasField`, `@FieldType`),
+//! builtin (`@typeInfo`, `@hasDecl`, `@hasField`, `@FieldType`, and those
+//! that make a type, as `@Struct` and `@Int` do),
 //! a `comptime` parameter and an `anytype` parameter; each decision made at
 //! compile time outside comptime code (comptime_known.zig), as `comptime
 //! if`, `comptime switch`, `comptime and`; and whether the function
@@ -45,7 +46,7 @@ pub const Tally = struct {
     unknown: []const []const u8,
 };
 
-const reflection = [_][]const u8{ "@typeInfo", "@Type", "@hasDecl", "@hasField", "@FieldType" };
+const reflection = [_][]const u8{ "@typeInfo", "@hasDecl", "@hasField", "@FieldType" } ++ comptime_known.type_makers;
 
 /// The tally of `function`. Allocated with `arena`.
 pub fn of(arena: Allocator, tree: *const Ast, function: functions.Function) Allocator.Error!Tally {
@@ -188,6 +189,9 @@ test "the tally: each construct where it is, and what the source cannot show" {
         \\    if (@sizeOf(T) > 8) @compileError("too big");
         \\    return if (T == u8 and x > 0) x else 0;
         \\}
+        \\fn make(bits: u16) type {
+        \\    return @Int(.unsigned, bits);
+        \\}
     ;
     var tree = try Ast.parse(arena, source, .{});
     try std.testing.expectEqual(0, tree.errors.len);
@@ -230,6 +234,9 @@ test "the tally: each construct where it is, and what the source cannot show" {
         \\  23:9 comptime T
         \\  24:5 comptime if
         \\  25:24 comptime and
+        \\  unknown: how many times it is instantiated, and with what
+        \\make, returns a type
+        \\  28:12 @Int
         \\  unknown: how many times it is instantiated, and with what
         \\
     , got.items);

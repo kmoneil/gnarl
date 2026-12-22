@@ -273,11 +273,13 @@ const Binding = struct {
     found: ?Kind = null,
 };
 
-/// Builtins that give a type.
-const type_builtins = [_][]const u8{
-    "@TypeOf", "@FieldType", "@EnumLiteral", "@Int",  "@Tuple",  "@Pointer",
-    "@Fn",     "@Struct",    "@Union",       "@Enum", "@Vector", "@Frame",
+/// Builtins that make a type from a description of it.
+pub const type_makers = [_][]const u8{
+    "@EnumLiteral", "@Int", "@Tuple", "@Pointer", "@Fn", "@Struct", "@Union", "@Enum", "@SpirvType",
 };
+
+/// Builtins that give a type.
+const type_builtins = type_makers ++ [_][]const u8{ "@TypeOf", "@FieldType", "@Vector", "@Frame" };
 
 /// Builtins whose result is known at compile time whatever they are given:
 /// what they take must be known.
@@ -286,15 +288,20 @@ const always_known = [_][]const u8{
     "@bitOffsetOf", "@hasDecl",  "@hasField", "@inComptime", "@src",     "@embedFile",
 };
 
-/// Builtins whose result is known when all they are given is.
+/// Builtins whose result is known when all they are given is: conversions
+/// and arithmetic. `zig fmt` writes `@intFromEnum` as `@backingInt` and
+/// `@enumFromInt` as `@fromBackingInt`, so each pair must read the same.
 const known_of_known = [_][]const u8{
-    "@as",           "@intCast",   "@truncate",     "@intFromEnum",  "@enumFromInt", "@intFromBool",
-    "@tagName",      "@errorName", "@field",        "@min",          "@max",         "@abs",
-    "@bitCast",      "@floatCast", "@floatFromInt", "@intFromFloat", "@divExact",    "@divFloor",
-    "@divCeil",      "@divTrunc",  "@mod",          "@rem",          "@shlExact",    "@shrExact",
-    "@clz",          "@ctz",       "@popCount",     "@byteSwap",     "@bitReverse",  "@errorFromInt",
-    "@intFromError", "@errorCast", "@splat",        "@sqrt",         "@floor",       "@ceil",
-    "@trunc",        "@round",
+    "@as",              "@intCast",         "@truncate",        "@intFromEnum",     "@enumFromInt",  "@intFromBool",
+    "@backingInt",      "@fromBackingInt",  "@tagName",         "@errorName",       "@field",        "@min",
+    "@max",             "@abs",             "@bitCast",         "@floatCast",       "@floatFromInt", "@intFromFloat",
+    "@divExact",        "@divFloor",        "@divCeil",         "@divTrunc",        "@mod",          "@rem",
+    "@shlExact",        "@shrExact",        "@clz",             "@ctz",             "@popCount",     "@byteSwap",
+    "@bitReverse",      "@errorFromInt",    "@intFromError",    "@errorCast",       "@splat",        "@sqrt",
+    "@floor",           "@ceil",            "@trunc",           "@round",           "@sin",          "@cos",
+    "@tan",             "@exp",             "@exp2",            "@log",             "@log2",         "@log10",
+    "@addWithOverflow", "@subWithOverflow", "@mulWithOverflow", "@shlWithOverflow", "@mulAdd",       "@select",
+    "@shuffle",         "@reduce",          "@unionInit",
 };
 
 fn isOneOf(name: []const u8, list: []const []const u8) bool {
@@ -799,6 +806,62 @@ test "comptime parameters, their fields, types and reflection are known; a run-t
         \\8:9 if assertion
         \\8:39 and in_condition
         \\11:5 if known
+        \\
+    );
+}
+
+test "every builtin Zig has is in one list: a type, known, known of what is known, or not known" {
+    // What runs, reads memory, or gives a pointer, whose target may change;
+    // and `@import` and `@This`, which `Known.builtin` answers itself.
+    const not_known = [_][]const u8{
+        "@addrSpaceCast",      "@alignCast",      "@atomicLoad",             "@atomicRmw",         "@atomicStore",
+        "@branchHint",         "@breakpoint",     "@call",                   "@cmpxchgStrong",     "@cmpxchgWeak",
+        "@compileError",       "@compileLog",     "@constCast",              "@cVaArg",            "@cVaCopy",
+        "@cVaEnd",             "@cVaStart",       "@disableInstrumentation", "@disableIntrinsics", "@errorReturnTrace",
+        "@export",             "@extern",         "@fieldParentPtr",         "@frame",             "@frameAddress",
+        "@import",             "@intFromPtr",     "@memcpy",                 "@memmove",           "@memset",
+        "@panic",              "@prefetch",       "@ptrCast",                "@ptrFromInt",        "@returnAddress",
+        "@setEvalBranchQuota", "@setFloatMode",   "@setRuntimeSafety",       "@This",              "@trap",
+        "@volatileCast",       "@wasmMemoryGrow", "@wasmMemorySize",         "@workGroupId",       "@workGroupSize",
+        "@workItemId",
+    };
+    const lists = [_][]const []const u8{ &type_builtins, &always_known, &known_of_known, &not_known };
+    var failed = false;
+    for (std.zig.BuiltinFn.list.keys()) |name| {
+        var in: usize = 0;
+        for (lists) |list| in += @intFromBool(isOneOf(name, list));
+        if (in == 1) continue;
+        std.debug.print("{s} is in {d} of the lists\n", .{ name, in });
+        failed = true;
+    }
+    for (lists) |list| for (list) |name| {
+        if (std.zig.BuiltinFn.list.has(name)) continue;
+        std.debug.print("{s} is no builtin of this Zig\n", .{name});
+        failed = true;
+    };
+    if (failed) return error.TestUnexpectedResult;
+}
+
+test "an enum's integer is known by either name, and a comptime_int or comptime_float parameter without `comptime`" {
+    try expectDecided(
+        \\const E = enum(u8) { a, b };
+        \\fn f(comptime e: E, n: comptime_int, r: comptime_float, x: u8, y: E) void {
+        \\    if (@intFromEnum(e) == 0) a();
+        \\    if (@backingInt(e) == 0) a();
+        \\    if (@as(E, @enumFromInt(1)) == e) a();
+        \\    if (@as(E, @fromBackingInt(1)) == e) a();
+        \\    if (n > 3) a();
+        \\    if (r > 0.5) a();
+        \\    if (@backingInt(y) == 0) a();
+        \\    if (@as(E, @fromBackingInt(x)) == e) a();
+        \\}
+    , "f",
+        \\3:5 if known
+        \\4:5 if known
+        \\5:5 if known
+        \\6:5 if known
+        \\7:5 if known
+        \\8:5 if known
         \\
     );
 }

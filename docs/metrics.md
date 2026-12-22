@@ -139,7 +139,8 @@ held to, are on [Cognitive complexity](cognitive.md).
 
 `--explain` tallies what of a function runs at compile time: each
 `comptime` block or expression, `inline` loop or prong, reflection builtin
-(`@typeInfo`, `@Type`, `@hasDecl`, `@hasField`, `@FieldType`), comptime
+(`@typeInfo`, `@hasDecl`, `@hasField`, `@FieldType`, and those that make
+a type, as `@Struct` and `@Int` do), comptime
 and `anytype` parameter, decision made at compile time (`comptime if`,
 `comptime and`), and whether it returns a type. What the source
 alone cannot show it names as unknown rather than leaving out: the
