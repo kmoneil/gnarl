@@ -2,7 +2,8 @@
 //! each statement of each block, and each block's statements together,
 //! estimated as `--explain path:A-B` estimates a range, best first.
 //!
-//! Best is a clean cut: no `return`, `break` or `continue` leaves it, it
+//! Best is a clean cut: no `return`, `break` or `continue` leaves it, nor
+//! does the block a `defer` in it waits for go on past it, it
 //! takes four parameters or fewer and gives back a value at most; then
 //! one that would need a struct of either; then one a jump leaves, which
 //! would need reworking; past a clean cut, the fewer values carried in
