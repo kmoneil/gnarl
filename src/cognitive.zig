@@ -101,8 +101,8 @@ const Item = struct {
 /// What a node is to the one it is in, where that changes what it costs.
 const Place = enum {
     other,
-    /// A branch's body or a block handler: a labeled block there is that
-    /// branch's level, not a value with a level of its own.
+    /// A branch's body, a block handler, or what a `defer` or the like
+    /// does: a labeled block there is not a value with a level of its own.
     body,
     /// A statement in a block: a labeled block there is not a value.
     statement,
@@ -157,8 +157,11 @@ const Walk = struct {
             .@"break", .@"continue", .@"return" => try w.jump(item),
             .@"errdefer" => {
                 try w.add(.{ .token = w.tree.nodeMainToken(item.node), .construct = "errdefer", .adds = 1, .why = "a branch taken only on the error path" });
-                try w.pushChildren(item.node, item.depth, item.frame, .other);
+                try w.pushChildren(item.node, item.depth, item.frame, .body);
             },
+            .@"defer" => try w.pushChildren(item.node, item.depth, item.frame, .body),
+            // Each may be a statement or stand before a value.
+            .@"comptime", .@"nosuspend" => try w.pushChildren(item.node, item.depth, item.frame, if (item.place == .other) .other else .body),
             else => try w.pushChildren(item.node, item.depth, item.frame, .other),
         }
     }
@@ -534,7 +537,7 @@ test "every example in docs/cognitive.md: its count, and each line's costs as it
             try std.testing.expectEqual(want, got);
         }
     }
-    try std.testing.expectEqual(23, examples);
+    try std.testing.expectEqual(24, examples);
 }
 
 /// Checks each function in `source` has its expected count, given a line
@@ -638,6 +641,52 @@ test "a labeled block as a statement or a branch's body costs nothing itself" {
         \\statement 1
         \\body 4
         \\passed 4
+        \\
+    );
+}
+
+test "a labeled block that is what a defer, errdefer, comptime or nosuspend statement does is no value" {
+    try expectCounts(
+        \\fn deferred(c: bool) void {
+        \\    defer blk: {
+        \\        if (c) break :blk;
+        \\        work();
+        \\    }
+        \\}
+        \\fn onError(c: bool) !void {
+        \\    errdefer blk: {
+        \\        if (c) break :blk;
+        \\        undo();
+        \\    }
+        \\    try work();
+        \\}
+        \\fn early(comptime c: bool) void {
+        \\    comptime blk: {
+        \\        if (c) break :blk;
+        \\        check();
+        \\    }
+        \\}
+        \\fn awake(c: bool) void {
+        \\    nosuspend blk: {
+        \\        if (c) break :blk;
+        \\        work();
+        \\    }
+        \\}
+        \\fn value(comptime c: bool) u8 {
+        \\    const v = comptime blk: {
+        \\        if (c) break :blk 1;
+        \\        break :blk 2;
+        \\    };
+        \\    return v;
+        \\}
+    ,
+        // The if alone, 1, and the errdefer's 1 with it; before a value,
+        // the block 1 and the if one level in 2.
+        \\deferred 1
+        \\onError 2
+        \\early 1
+        \\awake 1
+        \\value 3
         \\
     );
 }

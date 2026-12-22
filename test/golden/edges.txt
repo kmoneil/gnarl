@@ -11,8 +11,8 @@
 71 Item.first cyclomatic=2 cognitive=1 lines=2 nesting=1 params=2 weighted=2 class=normal
 75 Item.until cyclomatic=2 cognitive=1 lines=4 nesting=1 params=1 weighted=1 class=normal
 83 blockAlone cyclomatic=2 cognitive=1 lines=4 nesting=2 params=1 weighted=1 class=normal
-90 blockDeferred cyclomatic=2 cognitive=3 lines=4 nesting=2 params=1 weighted=1 class=normal
-97 blockOnError cyclomatic=2 cognitive=4 lines=5 nesting=2 params=1 weighted=1 class=normal
+90 blockDeferred cyclomatic=2 cognitive=1 lines=4 nesting=2 params=1 weighted=1 class=normal
+97 blockOnError cyclomatic=2 cognitive=2 lines=5 nesting=2 params=1 weighted=1 class=normal
 105 blockAsValue cyclomatic=2 cognitive=3 lines=5 nesting=2 params=1 weighted=1 class=normal
 113 act cyclomatic=1 cognitive=0 lines=1 nesting=0 params=0 weighted=0 class=normal
 115 tryIt cyclomatic=1 cognitive=0 lines=1 nesting=0 params=0 weighted=0 class=normal
