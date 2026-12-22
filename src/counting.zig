@@ -31,8 +31,8 @@ pub const changes = [_]Version{
 /// and this names it; the test's message gives the hashes to set.
 pub const golden: Golden = .{
     .release = .{ .major = 0, .minor = 11, .patch = 0 },
-    .fixtures = "eaa119e9be1384a6",
-    .tables = "8fc6574f0c107c1a",
+    .fixtures = "fe4d39cf6952ad1b",
+    .tables = "2686df4deea49bc4",
 };
 
 pub const Golden = struct {
