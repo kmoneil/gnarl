@@ -118,7 +118,8 @@ fn decisions(arena: Allocator, tree: *const Ast, function: Node.Index, items: *s
             .in_comptime, .in_condition => continue,
             .known, .forced, .assertion => {},
         }
-        const token = tree.nodeMainToken(entry.key_ptr.*);
+        // A labeled switch's main token is its label.
+        const token = if (tree.fullSwitch(entry.key_ptr.*)) |full| full.ast.switch_token else tree.nodeMainToken(entry.key_ptr.*);
         try items.append(arena, .{ .token = token, .construct = try std.mem.concat(arena, u8, &.{ "comptime ", tree.tokenSlice(token) }) });
     }
 }
@@ -192,6 +193,12 @@ test "the tally: each construct where it is, and what the source cannot show" {
         \\fn make(bits: u16) type {
         \\    return @Int(.unsigned, bits);
         \\}
+        \\fn labeled(x: T) u8 {
+        \\    return out: switch (kind(x)) {
+        \\        .int => break :out 1,
+        \\        else => @compileError("no"),
+        \\    };
+        \\}
     ;
     var tree = try Ast.parse(arena, source, .{});
     try std.testing.expectEqual(0, tree.errors.len);
@@ -238,6 +245,8 @@ test "the tally: each construct where it is, and what the source cannot show" {
         \\make, returns a type
         \\  28:12 @Int
         \\  unknown: how many times it is instantiated, and with what
+        \\labeled
+        \\  31:17 comptime switch
         \\
     , got.items);
 }

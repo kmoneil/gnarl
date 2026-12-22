@@ -783,7 +783,7 @@ fn expectDecided(source: [:0]const u8, name: []const u8, expected: []const u8) !
     }.lessThan);
     var got: std.ArrayList(u8) = .empty;
     for (nodes.items) |n| {
-        const token = tree.nodeMainToken(n);
+        const token = if (tree.fullSwitch(n)) |full| full.ast.switch_token else tree.nodeMainToken(n);
         const loc = tree.tokenLocation(0, token);
         try got.print(arena, "{d}:{d} {s} {t}\n", .{ loc.line + 1, loc.column + 1, tree.tokenSlice(token), d.get(n).? });
     }

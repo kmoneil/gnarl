@@ -229,7 +229,7 @@ const Walk = struct {
     /// compile time.
     fn switchOn(w: *Walk, item: Item) Allocator.Error!void {
         const full = w.tree.fullSwitch(item.node).?;
-        const in = try w.enter(item, w.tree.nodeMainToken(item.node), "switch", w.decided.get(item.node) != null);
+        const in = try w.enter(item, full.ast.switch_token, "switch", w.decided.get(item.node) != null);
         try w.push(.{ .node = full.ast.condition, .depth = item.depth, .frame = item.frame });
         for (full.ast.cases) |case| try w.push(.{ .node = case, .depth = in.depth, .frame = in.frame });
     }

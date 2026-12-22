@@ -1939,3 +1939,24 @@ test "every golden fixture function: the explanation agrees with its golden row"
     }
     try std.testing.expect(checked > 100);
 }
+
+test "a labeled switch decided at compile time is named at its keyword by each metric, not at its label" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const explained = try explainSource(arena,
+        \\fn f(x: T) u8 {
+        \\    return out: switch (kind(x)) {
+        \\        .int => break :out 1,
+        \\        else => @compileError("no"),
+        \\    };
+        \\}
+    , &.{"f"});
+    var out: Writer.Allocating = .init(arena);
+    try write(&out.writer, .text, explained.explanations, .{ .version = "0.0.0" });
+    const text = out.written();
+    try std.testing.expect(std.mem.find(u8, text, "switch at 2:17 adds nothing") != null);
+    try std.testing.expect(std.mem.find(u8, text, "switch at 2:17 opens no level") != null);
+    try std.testing.expect(std.mem.find(u8, text, "2:17  comptime switch") != null);
+    try std.testing.expect(std.mem.find(u8, text, "2:12") == null);
+}

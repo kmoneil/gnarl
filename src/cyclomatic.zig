@@ -107,7 +107,7 @@ fn note(
         .switch_case_inline,
         // A decided switch names itself, not each prong.
         => if (decided != null) return else try prongBranch(arena, tree, node, adds),
-        .@"switch", .switch_comma => if (decided != null) .{ .token = tree.nodeMainToken(node), .construct = "switch", .adds = 0 } else return,
+        .@"switch", .switch_comma => if (decided != null) .{ .token = tree.fullSwitch(node).?.ast.switch_token, .construct = "switch", .adds = 0 } else return,
         else => plainBranch(tree, node, adds) orelse return,
     };
     branch.adds = adds;
