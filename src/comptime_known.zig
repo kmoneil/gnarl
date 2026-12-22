@@ -379,6 +379,10 @@ const Known = struct {
     around: []const Node.Index = &.{},
     /// Names the function does not bind, as what they are known to be.
     outer: std.StringHashMapUnmanaged(Kind) = .empty,
+    /// Each container's `const` read, as what it is known to be: one read
+    /// through its container (`S.a`) is no name of `outer`'s, and two that
+    /// each read the one before twice are worked out once.
+    consts: std.AutoHashMapUnmanaged(Node.Index, Kind) = .empty,
 
     fn isKnown(k: *Known, node: Node.Index) Allocator.Error!bool {
         return (try k.kindOf(node, 0)).isKnown();
@@ -545,7 +549,12 @@ const Known = struct {
             const decl = tree.fullVarDecl(m) orelse return .value;
             if (tree.tokenTag(decl.ast.mut_token) == .keyword_var) return .runtime;
             const init = decl.ast.init_node.unwrap() orelse return .runtime;
-            return try k.declaredConst(c, init, depth);
+            if (k.consts.get(m)) |kind| return kind;
+            // In a cycle, which Zig would refuse, it is a `const` still.
+            try k.consts.put(k.arena, m, .namespace);
+            const kind = try k.declaredConst(c, init, depth);
+            try k.consts.put(k.arena, m, kind);
+            return kind;
         }
         return null;
     }
@@ -1071,6 +1080,25 @@ test "a prong's capture is known when its switch's operand is, but not in a swit
         \\20:25 if known
         \\
     );
+}
+
+test "a const read through its container is worked out once, however many read it" {
+    // Each const reads the one before it twice: worked out at each read,
+    // the last of 40 is a trillion of them.
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(arena, "const S = struct {\n    const a0 = true;\n");
+    for (1..41) |i| try source.print(arena, "    const a{d} = S.a{d} and S.a{d};\n", .{ i, i - 1, i - 1 });
+    try source.appendSlice(arena, "};\nfn f() void {\n    if (S.a40) g();\n}\n");
+    const tree = try Ast.parse(arena, try source.toOwnedSliceSentinel(arena, 0), .{});
+    try std.testing.expectEqual(0, tree.errors.len);
+    const decls = tree.rootDecls();
+
+    var fixed: std.heap.FixedBufferAllocator = .init(try arena.alloc(u8, 1 << 20));
+    const d = try of(fixed.allocator(), &tree, decls[decls.len - 1]);
+    try std.testing.expectEqual(1, d.whys.count());
 }
 
 test "a method reads what the function around it binds only when it is known" {
