@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 const formats = @import("formats.zig");
+const mended = @import("utf8.zig").mended;
 
 pub const Level = enum { @"error", warning, note };
 
@@ -30,9 +31,17 @@ pub const Messages = struct {
     /// Whether each is written to stderr as it is added.
     echo: bool = true,
 
+    /// Adds `message`, its text mended: it may quote a file's name, an
+    /// argument or what git said.
     pub fn add(m: *Messages, message: Message) Allocator.Error!void {
-        try m.items.append(m.arena, message);
-        if (m.echo) print(message);
+        var valid = message;
+        valid.path = try mended(m.arena, message.path);
+        valid.text = try mended(m.arena, message.text);
+        const more = try m.arena.alloc([]const u8, message.more.len);
+        for (message.more, more) |line, *out| out.* = try mended(m.arena, line);
+        valid.more = more;
+        try m.items.append(m.arena, valid);
+        if (m.echo) print(valid);
     }
 
     /// Adds an error about `path`.

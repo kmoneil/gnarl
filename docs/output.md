@@ -14,6 +14,11 @@ The json and xml documents carry a `schema` number. It goes up when a
 field is renamed, moved or taken away; a field added leaves it as it is.
 A program should read the fields it knows and leave the rest.
 
+Every format is UTF-8. A byte of a source file that is not, which Zig
+takes in a string and so in a test's name, is shown as `?`, one for each
+byte, so the lines and columns are the file's own. A file whose path is
+not UTF-8 is an error and is not read, since no report could name it.
+
 The json documents are compact, with the functions or explanations last
 and one to a line, so a reader can stop early or take a line at a time.
 The xml documents hold the same fields as attributes, with the same

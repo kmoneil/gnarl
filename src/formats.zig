@@ -1,5 +1,7 @@
 //! The pieces the xml, csv and tsv writers share.
 //!
+//! What they are given is UTF-8, mended where it entered (utf8.zig).
+//!
 //! xml: every value is an attribute, escaped; the documents have no text
 //! content. csv: RFC 4180 quoting, a field quoted only when it holds a
 //! comma, a quote or a line break, a quote inside doubled. tsv: no field
@@ -10,31 +12,43 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 
-/// ` name="value"`, the value escaped for an attribute.
+const utf8 = @import("utf8.zig");
+
+/// ` name="value"`, the value escaped for an attribute. What XML 1.0 does
+/// not allow in a document at all is written as U+FFFD: a control
+/// character, U+FFFE, U+FFFF, and a byte that is not UTF-8, which `value`
+/// is not to hold.
 pub fn attr(w: *Writer, name: []const u8, value: []const u8) Writer.Error!void {
     try w.print(" {s}=\"", .{name});
-    var view = std.unicode.Utf8View.initUnchecked(value);
-    var it = view.iterator();
-    while (it.nextCodepointSlice()) |c| {
-        if (c.len > 1) {
-            try w.writeAll(c);
-            continue;
-        }
-        switch (c[0]) {
-            '&' => try w.writeAll("&amp;"),
-            '<' => try w.writeAll("&lt;"),
-            '>' => try w.writeAll("&gt;"),
-            '"' => try w.writeAll("&quot;"),
-            '\'' => try w.writeAll("&apos;"),
-            '\t' => try w.writeAll("&#9;"),
-            '\n' => try w.writeAll("&#10;"),
-            '\r' => try w.writeAll("&#13;"),
-            // Not allowed in XML 1.0 at all.
-            0...8, 11, 12, 14...31 => try w.writeAll("\u{FFFD}"),
-            else => try w.writeByte(c[0]),
-        }
+    var i: usize = 0;
+    while (i < value.len) {
+        const n = utf8.sequenceAt(value, i) orelse 0;
+        if (n > 1) try attrWide(w, value[i..][0..n]) else try attrByte(w, if (n == 0) 0 else value[i]);
+        i += @max(n, 1);
     }
     try w.writeByte('"');
+}
+
+/// A character of two bytes or more, in an attribute.
+fn attrWide(w: *Writer, c: []const u8) Writer.Error!void {
+    const barred = std.mem.eql(u8, c, "\u{FFFE}") or std.mem.eql(u8, c, "\u{FFFF}");
+    try w.writeAll(if (barred) "\u{FFFD}" else c);
+}
+
+/// A character of one byte, in an attribute.
+fn attrByte(w: *Writer, c: u8) Writer.Error!void {
+    switch (c) {
+        '&' => try w.writeAll("&amp;"),
+        '<' => try w.writeAll("&lt;"),
+        '>' => try w.writeAll("&gt;"),
+        '"' => try w.writeAll("&quot;"),
+        '\'' => try w.writeAll("&apos;"),
+        '\t' => try w.writeAll("&#9;"),
+        '\n' => try w.writeAll("&#10;"),
+        '\r' => try w.writeAll("&#13;"),
+        0...8, 11, 12, 14...31 => try w.writeAll("\u{FFFD}"),
+        else => try w.writeByte(c),
+    }
 }
 
 pub fn attrInt(w: *Writer, name: []const u8, value: anytype) Writer.Error!void {
@@ -169,6 +183,7 @@ pub const Element = struct {
 /// element is closed in order and that nothing but whitespace is between
 /// them. Allocated with `arena`.
 pub fn readXml(arena: std.mem.Allocator, text: []const u8) !Element {
+    if (!std.unicode.utf8ValidateSlice(text)) return error.BadXml;
     var r: XmlReader = .{ .arena = arena, .text = text };
     if (std.mem.startsWith(u8, text, "<?xml")) r.pos = (std.mem.find(u8, text, "?>") orelse return error.BadXml) + 2;
     const root = try r.element();
@@ -271,6 +286,27 @@ test "attr: everything that would break an attribute is escaped, and reads back"
     try out.writer.writeAll("/>");
     try std.testing.expectEqualStrings("<x name=\"test &quot;a&lt;b&gt;&amp;&apos;c&apos;&quot;&#9;with é\"/>", out.written());
     try std.testing.expectEqualStrings(value, (try readXml(arena, out.written())).get("name").?);
+}
+
+test "attr: what an XML document may not hold is U+FFFD, and the quote after it closes the value" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "a\x01b", "a\u{FFFD}b" },
+        .{ "\u{FFFE}\u{FFFF}", "\u{FFFD}\u{FFFD}" },
+        // Not UTF-8, which nothing gnarl holds is; not to be written on
+        // without end all the same, nor to take the quote with it.
+        .{ "\xff", "\u{FFFD}" },
+        .{ "\xe6", "\u{FFFD}" },
+        .{ "\xe6\x97", "\u{FFFD}\u{FFFD}" },
+    }) |case| {
+        var out: Writer.Allocating = .init(arena);
+        try out.writer.writeAll("<x");
+        try attr(&out.writer, "name", case[0]);
+        try out.writer.writeAll("/>");
+        try std.testing.expectEqualStrings(case[1], (try readXml(arena, out.written())).get("name").?);
+    }
 }
 
 test "field: csv quotes only when it must, tsv escapes; both read back" {

@@ -19,6 +19,7 @@ const report = @import("report.zig");
 const select = @import("select.zig");
 const skill = @import("skill.zig");
 const Classes = @import("thresholds.zig").Classes;
+const utf8 = @import("utf8.zig");
 const walk = @import("walk.zig");
 
 /// The command lines gnarl takes: how --help begins, and all a usage
@@ -269,8 +270,10 @@ const Context = struct {
     }
 
     /// `source` parsed, or null when it does not parse: where and why is
-    /// said, under `label`.
-    fn parse(c: Context, label: []const u8, source: [:0]const u8) !?Ast {
+    /// said, under `label`. Every source is mended here first, so every
+    /// name and piece of it in a report is UTF-8.
+    fn parse(c: Context, label: []const u8, source: [:0]u8) !?Ast {
+        utf8.mend(source);
         var tree = try Ast.parse(c.gpa, source, .{});
         if (tree.errors.len == 0) return tree;
         // Freed however saying the errors goes.
@@ -306,7 +309,20 @@ fn collectFiles(c: Context, selectors: []const select.Selector) ![]const []const
     var files: std.ArrayList([]const u8) = .empty;
     for (paths.items) |arg| try collectPath(c, arg, &files);
     walk.sortUnique(&files);
-    return files.items;
+    return nameable(c, []const u8, files.items);
+}
+
+/// Of `files`, paths or a diff's files, those whose path is UTF-8, which a
+/// document can name; each other is said, and not read.
+fn nameable(c: Context, comptime File: type, files: []const File) ![]const File {
+    var out: std.ArrayList(File) = .empty;
+    for (files) |file| {
+        const path: []const u8 = if (File == diff.File) file.path else file;
+        if (std.unicode.utf8ValidateSlice(path)) {
+            try out.append(c.arena, file);
+        } else try c.said.fail(path, "not read: its path is not UTF-8 (each ? is a byte that is not), so no report can name it; rename it, or --exclude it", .{});
+    }
+    return out.items;
 }
 
 fn collectPath(c: Context, arg: []const u8, files: *std.ArrayList([]const u8)) !void {
@@ -396,7 +412,8 @@ const FanSink = struct {
     pub fn file(s: FanSink, _: std.mem.Allocator, path: []const u8, tree: *const Ast, classed: config.Classed) !void {
         var f = try fan.of(s.arena, path, tree);
         f.class = classed.class;
-        f.glob = classed.glob;
+        // An escape in complexity.zon can spell any byte.
+        f.glob = if (classed.glob) |glob| try utf8.mended(s.arena, glob) else null;
         try s.files.append(s.arena, f);
     }
 };
@@ -543,7 +560,7 @@ fn plural(n: usize) []const u8 {
 /// no path, git's whole work tree: what git lists is all that is read.
 fn runDiff(c: Context, ref: []const u8) !u8 {
     const paths: []const []const u8 = if (c.run.paths.len > 0) c.run.paths else &.{"."};
-    const changed = try diff.changedFiles(c.arena, c.io, ref, paths, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, c.said) orelse &.{};
+    const changed = try nameable(c, diff.File, try diff.changedFiles(c.arena, c.io, ref, paths, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, c.said) orelse &.{});
     var file_arena: std.heap.ArenaAllocator = .init(c.gpa);
     defer file_arena.deinit();
     var collected: diff.Collected = .{};
@@ -559,7 +576,7 @@ fn runDiff(c: Context, ref: []const u8) !u8 {
     const status = c.exitStatus(0);
     diff.write(c.out(), c.run.format, touched, .{
         .version = build_options.version,
-        .ref = ref,
+        .ref = try utf8.mended(c.arena, ref),
         .files = changed.len,
         .classes = c.settings.classes,
         .messages = c.said.items.items,
@@ -630,7 +647,7 @@ fn loadBaseline(arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u
             return .failed;
         },
     };
-    return .{ .held = .{ .path = path, .base = base, .text = text } };
+    return .{ .held = .{ .path = try utf8.mended(arena, path), .base = base, .text = text } };
 }
 
 /// Writes the baseline of `rows`, keeping what the one there holds of
@@ -2291,6 +2308,95 @@ test "--format csv and tsv: a header, then a row per function listed" {
         try std.testing.expectEqual(3, table.len);
         try std.testing.expectEqualStrings("path", table[0][0]);
         try std.testing.expectEqualStrings("test \"x, \\\"y\\\"\"", table[2][4]);
+    }
+}
+
+test "bytes that are not UTF-8: every format's document is whole, and shows each as ?" {
+    const io = std.testing.io;
+    const formats = @import("formats.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Each a string literal Zig takes. The one cut short would hide the
+    // quote after it from a reader that trusts its first byte.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "test \"bad \xff\xfe utf8\" {}\n" ++
+        "test \"cut \xe6\" {}\n" ++
+        "fn f(x: u8) void { g(\"\xff\"); if (x > 1) g(\"\xe6\"); }\n" ++
+        "const m = @import(\"\\xff\");\n" });
+    const names = [_][]const u8{ "test \"bad ?? utf8\"", "test \"cut ?\"", "f" };
+    for ([_][]const []const u8{ &.{ "--all", "bad.zig" }, &.{ "--explain", "bad.zig:1", "--explain", "bad.zig:2", "--explain", "bad.zig:3" }, &.{ "--files", "bad.zig" } }) |mode| {
+        for (std.enums.values(report.Format)) |format| {
+            const result = try runGnarl(tmp.dir, try std.mem.concat(arena, []const u8, &.{ &.{ "--format", @tagName(format) }, mode }));
+            defer std.testing.allocator.free(result.stdout);
+            defer std.testing.allocator.free(result.stderr);
+            try std.testing.expectEqualStrings("", result.stderr);
+            try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(result.stdout));
+            const key = if (std.mem.eql(u8, mode[0], "--explain")) "explanations" else if (std.mem.eql(u8, mode[0], "--files")) "files" else "functions";
+            switch (format) {
+                .text, .md => {},
+                .json => {
+                    const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.stdout, .{});
+                    const items = doc.object.get(key).?.array.items;
+                    if (key[0] == 'f' and key[1] == 'i') {
+                        try std.testing.expectEqualStrings("?", items[0].object.get("modules").?.array.items[0].string);
+                    } else {
+                        try std.testing.expectEqual(names.len, items.len);
+                        for (items) |item| try std.testing.expect(contains(&names, item.object.get("name").?.string));
+                    }
+                },
+                .xml => _ = try formats.readXml(arena, result.stdout),
+                .csv, .tsv => _ = try formats.readDelimited(arena, if (format == .csv) .csv else .tsv, result.stdout),
+            }
+        }
+    }
+
+    // One ? for each byte, so what is after one on its line is where an
+    // editor finds it; and a name picks as it is printed.
+    const f = try runGnarl(tmp.dir, &.{ "--explain", "bad.zig:3" });
+    defer std.testing.allocator.free(f.stdout);
+    defer std.testing.allocator.free(f.stderr);
+    try std.testing.expect(std.mem.find(u8, f.stdout, "3:28  if  +1") != null);
+    const picked = try runGnarl(tmp.dir, &.{ "--function", names[1], "--format", "tsv", "bad.zig" });
+    defer std.testing.allocator.free(picked.stdout);
+    defer std.testing.allocator.free(picked.stderr);
+    try std.testing.expectEqual(2, (try formats.readDelimited(arena, .tsv, picked.stdout)).len);
+
+    // An argument, which Windows can only give as valid text: a commit, a
+    // path in an error, and a name as the source spells it.
+    if (builtin.target.os.tag != .windows) {
+        for ([_][]const u8{ "json", "xml" }) |format| {
+            const result = try runGnarl(tmp.dir, &.{ "--diff", "\xe6", "--format", format, "." });
+            defer std.testing.allocator.free(result.stdout);
+            defer std.testing.allocator.free(result.stderr);
+            try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+            if (format[0] == 'x') {
+                try std.testing.expectEqualStrings("?", (try formats.readXml(arena, result.stdout)).get("ref").?);
+            } else try std.testing.expectEqualStrings("?", (try std.json.parseFromSliceLeaky(std.json.Value, arena, result.stdout, .{})).object.get("ref").?.string);
+        }
+        const result = try runGnarl(tmp.dir, &.{ "--json", "--function", "test \"cut \xe6\"", "bad.zig", "no\xe6.zig" });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+        const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.stdout, .{});
+        try std.testing.expectEqual(1, doc.object.get("functions").?.array.items.len);
+        const errors = doc.object.get("errors").?.array.items;
+        try std.testing.expectEqual(1, errors.len);
+        try std.testing.expectEqualStrings("no?.zig", errors[0].object.get("path").?.string);
+    }
+
+    // A path, which only Linux lets be any bytes.
+    if (builtin.target.os.tag == .linux) {
+        try tmp.dir.writeFile(io, .{ .sub_path = "caf\xe9.zig", .data = "fn g() void {}\n" });
+        const result = try runGnarl(tmp.dir, &.{ "--json", "--all", "." });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+        const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.stdout, .{});
+        try std.testing.expectEqual(names.len, doc.object.get("functions").?.array.items.len);
+        try std.testing.expectEqualStrings("caf?.zig", doc.object.get("errors").?.array.items[0].object.get("path").?.string);
     }
 }
 
