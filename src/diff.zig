@@ -127,10 +127,12 @@ pub const File = struct {
 
 const Git = struct { ok: bool, stdout: []const u8, stderr: []const u8 };
 
+const Error = Allocator.Error || Io.Cancelable;
+
 /// Runs git in the current directory. Null when there is no git to run.
-fn git(arena: Allocator, io: Io, argv: []const []const u8) Allocator.Error!?Git {
+fn git(arena: Allocator, io: Io, argv: []const []const u8) Error!?Git {
     const r = std.process.run(arena, io, .{ .argv = argv }) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
+        error.OutOfMemory, error.Canceled => |e| return e,
         else => return null,
     };
     const ok = switch (r.term) {
@@ -157,7 +159,7 @@ test "inWorkTree: yes is `true`, not the exit status alone" {
 /// `paths`, sorted, as walk would list them (no hidden or build-output
 /// paths, nothing `excludes` leaves out). Null when git cannot say; why is
 /// said in `said`.
-pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []const u8, excludes: walk.Excludes, said: *messages.Messages) Allocator.Error!?[]const File {
+pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []const u8, excludes: walk.Excludes, said: *messages.Messages) Error!?[]const File {
     const inside = try git(arena, io, &.{ "git", "rev-parse", "--is-inside-work-tree" }) orelse {
         try said.fail("--diff", "git is not there to ask what changed", .{});
         return null;
@@ -253,7 +255,7 @@ fn byPath(_: void, a: File, b: File) bool {
 }
 
 /// The file at `ref`, as git has it, ready to parse.
-pub fn oldSource(arena: Allocator, io: Io, ref: []const u8, file: File) Allocator.Error!?[:0]u8 {
+pub fn oldSource(arena: Allocator, io: Io, ref: []const u8, file: File) Error!?[:0]u8 {
     const shown = try git(arena, io, &.{ "git", "show", try arena.print("{s}:./{s}", .{ ref, file.git_path }) }) orelse return null;
     if (!shown.ok) return null;
     return try arena.dupeSentinel(u8, shown.stdout, 0);

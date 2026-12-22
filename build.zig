@@ -37,6 +37,9 @@ pub fn build(b: *std.Build) void {
     // `zig build test -Dupdate`: a golden table whose numbers moved is
     // rewritten to them (src/golden.zig).
     test_options.addOption(bool, "update", b.option(bool, "update", "Rewrite the golden tables to what gnarl measures") orelse false);
+    // A test that needs git skips when there is none, which reads as a pass
+    // where git should be there: `-Drequire-git` fails it, as CI does.
+    test_options.addOption(bool, "require_git", b.option(bool, "require-git", "Fail a test that needs git rather than skip it") orelse false);
     const test_module = gnarlModule(b, target, optimize, options);
     test_module.addOptions("test_options", test_options);
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));

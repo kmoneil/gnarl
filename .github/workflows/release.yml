@@ -51,8 +51,8 @@ jobs:
       - name: install zigvet
         env:
           GH_TOKEN: ${{ github.token }}
-          ZIGVET: v0.45.1
-          ZIGVET_SHA256: 21282f2411aeda19bee4434ccc41c69ec44ad575bfa20bcce35d8798579da773
+          ZIGVET: v0.69.0
+          ZIGVET_SHA256: 4ab67fc27dd14350bffeda731603d6f7f7a29c185d4c2508373bba28be7858d5
         run: |
           dir="$RUNNER_TEMP/zigvet"
           gh release download "$ZIGVET" --repo kmoneil/zigvet --pattern zigvet-linux-amd64 --dir "$dir"
@@ -65,8 +65,8 @@ jobs:
       - name: install zigdep
         env:
           GH_TOKEN: ${{ github.token }}
-          ZIGDEP: v0.1.0
-          ZIGDEP_SHA256: dcfc170250561a58f78ea154f42dc0573c1c3e1ba9a9fc55f3a09bcf8fecbbae
+          ZIGDEP: v0.3.1
+          ZIGDEP_SHA256: 73b0b2b81e81c3232d6a0db724078daaaa1b189e14d6d8378a4a7cde04782f3e
         run: |
           dir="$RUNNER_TEMP/zigdep"
           gh release download "$ZIGDEP" --repo kmoneil/zigdep --pattern zigdep-linux-amd64 --dir "$dir"
@@ -80,9 +80,9 @@ jobs:
       # formatting, and gnarl held to its own baseline, in every mode.
       - name: zig build test, in every mode
         run: |
-          zig build test --summary all
-          zig build test -Doptimize=ReleaseSafe --summary all
-          zig build test -Doptimize=ReleaseFast --summary all
+          zig build test -Drequire-git --test-timeout 120s --summary all
+          zig build test -Doptimize=safe -Drequire-git --test-timeout 120s --summary all
+          zig build test -Doptimize=fast -Drequire-git --test-timeout 120s --summary all
 
   build:
     name: build the binaries

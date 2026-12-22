@@ -72,7 +72,7 @@ from source with Zig 0.17:
 ```sh
 git clone https://github.com/kmoneil/gnarl
 cd gnarl
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 cp zig-out/bin/gnarl ~/.local/bin/   # or anywhere on your PATH
 ```
 
