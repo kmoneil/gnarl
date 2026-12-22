@@ -26,6 +26,7 @@ const Writer = Io.Writer;
 const baseline = @import("baseline.zig");
 const children = @import("children.zig");
 const formats = @import("formats.zig");
+const Code = formats.Code;
 const functions = @import("functions.zig");
 const measure = @import("measure.zig");
 const messages = @import("messages.zig");
@@ -612,8 +613,8 @@ fn writeRowsMarkdown(w: *Writer, touched: []const Touched) Writer.Error!void {
     for (touched) |t| {
         try w.print("| {t} |", .{t.change});
         for (metrics) |m| try w.print(" {s} |", .{cell(&cells, t, m)});
-        try w.print(" `{s}:{d}` | `{s}`", .{ t.path, t.line, t.name });
-        if (t.from) |f| try w.print(" (moved from `{s}:{d}`)", .{ f.path, f.line });
+        try w.print(" {f} | {f}", .{ Code{ .text = t.path, .line = t.line }, Code{ .text = t.name } });
+        if (t.from) |f| try w.print(" (moved from {f})", .{Code{ .text = f.path, .line = f.line }});
         try w.writeAll(" |\n");
     }
 }
@@ -917,6 +918,15 @@ test "write: csv and tsv hold where a function moved from, however long the path
         const rows = try formats.readDelimited(arena, if (format == .csv) .csv else .tsv, out.written());
         try std.testing.expectEqualStrings(long ++ ":17", rows[1][19]);
     }
+}
+
+test "write: a name or path holding a | or a backtick keeps its Markdown row whole" {
+    const now: Values = .{ .cyclomatic = 1, .cognitive = 0, .lines = 1, .nesting = 0, .params = 0, .params_weighted = 0 };
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, .md, &.{.{ .path = "a|b.zig", .line = 3, .name = "test \"a|`b`\"", .kind = .@"test", .class = .tests, .change = .same, .before = now, .after = now, .trips = &.{}, .from = .{ .path = "x|y.zig", .line = 1 } }}, .{ .version = "0.0.0", .ref = "HEAD", .files = 1, .classes = .defaults, .messages = &.{} });
+    try formats.expectWholeTables(out.written());
+    try std.testing.expect(std.mem.find(u8, out.written(), "| `a\\|b.zig:3` | ``test \"a\\|`b`\"`` (moved from `x\\|y.zig:1`) |\n") != null);
 }
 
 test "write: a flat dispatch's cyclomatic is marked dispatch, not ! or !!" {

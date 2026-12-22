@@ -11,6 +11,8 @@ const cognitive = @import("cognitive.zig");
 const comptime_tally = @import("comptime_tally.zig");
 const cyclomatic = @import("cyclomatic.zig");
 const formats = @import("formats.zig");
+const Code = formats.Code;
+const Folded = formats.Folded;
 const flow = @import("flow.zig");
 const functions = @import("functions.zig");
 const messages = @import("messages.zig");
@@ -607,7 +609,7 @@ const Reading = struct {
 fn writeFlow(w: *Writer, r: Range) Writer.Error!void {
     try w.writeAll("it would take ");
     if (r.needs.len == 0) try w.writeAll("nothing");
-    for (r.needs, 0..) |n, i| try w.print("{s}{s}{s}{s}", .{ if (i == 0) "" else ", ", n.name, if (n.type.len > 0) ": " else "", n.type });
+    for (r.needs, 0..) |n, i| try w.print("{s}{s}{s}{f}", .{ if (i == 0) "" else ", ", n.name, if (n.type.len > 0) ": " else "", Folded{ .text = n.type } });
     try w.writeAll("; and give back ");
     if (r.gives.len == 0) try w.writeAll("nothing");
     for (r.gives, 0..) |g, i| try w.print("{s}{s} ({s}, read after them)", .{ if (i == 0) "" else ", ", g.name, g.why });
@@ -836,7 +838,7 @@ fn writeTallyMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     try w.print("\n**comptime**: {d} construct{s} counted{s}.\n", .{ t.items.len, if (t.items.len == 1) "" else "s", if (t.returns_type) "; returns a type, whose methods are measured on their own" else "" });
     if (t.items.len > 0) {
         try w.writeAll("\n| at | construct |\n| --- | --- |\n");
-        for (t.items) |item| try w.print("| {d}:{d} | `{s}` |\n", .{ item.line, item.column, item.construct });
+        for (t.items) |item| try w.print("| {d}:{d} | {f} |\n", .{ item.line, item.column, Code{ .text = item.construct } });
     }
     for (t.unknown) |u| try w.print("\nUnknown from the source: {s}.\n", .{u});
 }
@@ -1050,7 +1052,7 @@ fn writeRegionsMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     var rows: RegionRows = .{ .all = all };
     while (rows.next()) |r| {
         const text, const more = shortText(r.text);
-        try w.print("| {s} | {d} | {d} | {d} | {d} | {d} | `{s}{s}`", .{ lineSpan(&buffer, r), r.level, r.cyclomatic, r.cognitive, r.lines, r.nesting, text, more });
+        try w.print("| {s} | {d} | {d} | {d} | {d} | {d} | {f}", .{ lineSpan(&buffer, r), r.level, r.cyclomatic, r.cognitive, r.lines, r.nesting, Code{ .text = text, .more = more } });
         if (r.statements > 1) try w.print(" ({d} statements)", .{r.statements});
         try w.writeAll(" |\n");
     }
@@ -1059,7 +1061,7 @@ fn writeRegionsMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
 fn writeRangeMarkdown(w: *Writer, e: Explanation, r: Range) Writer.Error!void {
     try w.print("**lines {d}-{d}**: cyclomatic +{d}, cognitive +{d} ({d} of it for depth), {d} logical lines, the deepest level {d}.\n\n", .{ r.first_line, r.last_line, r.cyclomatic, r.cognitive, r.depth, r.lines, r.nesting });
     const x = r.extracted;
-    try w.print("Moved into a function of its own, about: that function cyclomatic {d}, cognitive {d}, nesting {d}, params {d}; `{s}` keeps cyclomatic {d}, cognitive {d}, lines {d}.\n\nIt ", .{ x.helper.cyclomatic, x.helper.cognitive, x.helper.nesting, x.helper.params, e.name, x.rest.cyclomatic, x.rest.cognitive, x.rest.lines });
+    try w.print("Moved into a function of its own, about: that function cyclomatic {d}, cognitive {d}, nesting {d}, params {d}; {f} keeps cyclomatic {d}, cognitive {d}, lines {d}.\n\nIt ", .{ x.helper.cyclomatic, x.helper.cognitive, x.helper.nesting, x.helper.params, Code{ .text = e.name, .in = .prose }, x.rest.cyclomatic, x.rest.cognitive, x.rest.lines });
     try writeFlow(w, r);
     try w.writeAll(".\n\n");
     try writeLeaving(w, r.leaving);
@@ -1208,13 +1210,14 @@ fn writeText(w: *Writer, e: Explanation) Writer.Error!void {
     var type_width: usize = 0;
     for (e.params.each) |p| {
         name_width = @max(name_width, p.name.len);
-        type_width = @max(type_width, p.type.len);
+        type_width = @max(type_width, std.fmt.count("{f}", .{Folded{ .text = p.type }}));
     }
     for (e.params.each) |p| {
         try w.print("  {s}", .{p.name});
         try w.splatByteAll(' ', name_width - p.name.len + 2);
-        try w.print("{s}", .{p.type});
-        try w.splatByteAll(' ', type_width - p.type.len + 2);
+        const written: Folded = .{ .text = p.type };
+        try w.print("{f}", .{written});
+        try w.splatByteAll(' ', type_width - std.fmt.count("{f}", .{written}) + 2);
         try w.print("{d}", .{p.weight});
         if (p.why.len > 0) try w.print("  {s}", .{p.why});
         try w.writeByte('\n');
@@ -1267,7 +1270,7 @@ fn writeNotCounted(w: *Writer, items: anytype, format: enum { text, md }, says: 
         if (earlier) continue;
         switch (format) {
             .text => try w.print("  {s} at ", .{b.construct}),
-            .md => try w.print("\n`{s}` at ", .{b.construct}),
+            .md => try w.print("\n{f} at ", .{Code{ .text = b.construct, .in = .prose }}),
         }
         var first = true;
         for (items[i..]) |q| if (sameKind(q, b)) {
@@ -1294,7 +1297,7 @@ fn writeAt(w: *Writer, line: u32, column: u32, width: usize) Writer.Error!void {
 }
 
 fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
-    try w.print("### `{s}` at `{s}:{d}` (", .{ e.name, e.path, e.line });
+    try w.print("### {f} at {f} (", .{ Code{ .text = e.name, .in = .prose }, Code{ .text = e.path, .line = e.line, .in = .prose } });
     try writeClass(w, e);
     try w.writeAll(")\n\n");
     if (e.range) |r| return writeRangeMarkdown(w, e, r);
@@ -1305,7 +1308,7 @@ fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
         try w.writeAll(": 1, nothing branches.\n");
     } else {
         try w.writeAll(": 1, and 1 for each of these.\n\n| at | construct |\n| --- | --- |\n");
-        for (e.cyclomatic.branches) |b| if (b.adds > 0) try w.print("| {d}:{d} | `{s}` |\n", .{ b.line, b.column, b.construct });
+        for (e.cyclomatic.branches) |b| if (b.adds > 0) try w.print("| {d}:{d} | {f} |\n", .{ b.line, b.column, Code{ .text = b.construct } });
     }
     try writeNotCounted(w, e.cyclomatic.branches, .md, "adds nothing");
     try writeCognitiveMarkdown(w, e);
@@ -1316,7 +1319,7 @@ fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
         try w.writeAll(": no construct opens a level.\n");
     } else {
         try w.writeAll(": the deepest chain.\n\n| at | construct | level |\n| --- | --- | ---: |\n");
-        for (e.nesting.chain) |l| try w.print("| {d}:{d} | `{s}` | {d} |\n", .{ l.line, l.column, l.construct, l.level });
+        for (e.nesting.chain) |l| try w.print("| {d}:{d} | {f} | {d} |\n", .{ l.line, l.column, Code{ .text = l.construct }, l.level });
     }
     try writeNotCounted(w, e.nesting.decided, .md, "opens no level");
 
@@ -1333,7 +1336,7 @@ fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
         try w.writeAll(": none.\n");
     } else {
         try w.writeAll(".\n\n| name | type | weight | why |\n| --- | --- | ---: | --- |\n");
-        for (e.params.each) |p| try w.print("| `{s}` | `{s}` | {d} | {s} |\n", .{ p.name, p.type, p.weight, p.why });
+        for (e.params.each) |p| try w.print("| {f} | {f} | {d} | {s} |\n", .{ Code{ .text = p.name }, Code{ .text = p.type }, p.weight, p.why });
     }
     try writeTallyMarkdown(w, e);
     try writeRegionsMarkdown(w, e);
@@ -1348,7 +1351,7 @@ fn writeCognitiveMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     } else {
         try w.writeAll(": the sum of these.\n\n| at | construct | adds | why |\n| --- | --- | ---: | --- |\n");
         for (e.cognitive.costs) |c| if (c.adds > 0) {
-            try w.print("| {d}:{d} | `{s}` | {d} | {f} |\n", .{ c.line, c.column, c.construct, c.adds, Cost.Reason{ .cost = c } });
+            try w.print("| {d}:{d} | {f} | {d} | {f} |\n", .{ c.line, c.column, Code{ .text = c.construct }, c.adds, Cost.Reason{ .cost = c } });
         };
     }
     try writeNotCounted(w, e.cognitive.costs, .md, "adds nothing");
@@ -1752,6 +1755,49 @@ test "write: what makes a function test code, in every format" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "write: a |, a backtick and a type over several lines keep each Markdown row whole, and each text one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\test "a|`b`" {
+        \\    comptime var total: u8 = 0;
+        \\    for (xs) |x| {
+        \\        switch (x) {
+        \\            '|', '`' => total += 1,
+        \\            else => {},
+        \\        }
+        \\    }
+        \\}
+        \\fn f(opts: struct {
+        \\    a: u8,
+        \\    b: u8 = '|',
+        \\}, x: ?u8) void {
+        \\    if (x) |y| {
+        \\        while (it.next()) |z| g(y | z, opts);
+        \\    }
+        \\    for (0..2) |i| g(i, opts);
+        \\}
+        \\
+    ;
+    const got = (try explainSource(arena, source, &.{ "a.zig:1", "f", "a.zig:14-16" })).explanations;
+    var md: Writer.Allocating = .init(arena);
+    try write(&md.writer, .md, got, .{ .version = "0.0.0" });
+    try formats.expectWholeTables(md.written());
+    for ([_][]const u8{
+        "### ``test \"a|`b`\"`` at `a.zig:1` (",
+        "| ``prong '\\|', '`'`` |\n",
+        "| `opts` | `struct { a: u8, b: u8 = '\\|', }` | 1 |  |\n",
+        "| `if (x) \\|y\\| {` |\n",
+    }) |line| try std.testing.expect(std.mem.find(u8, md.written(), line) != null);
+
+    var text: Writer.Allocating = .init(arena);
+    try write(&text.writer, .text, got, .{ .version = "0.0.0" });
+    try std.testing.expect(std.mem.find(u8, text.written(), "\n  opts  struct { a: u8, b: u8 = '|', }  1\n  x     ?u8                             1\n") != null);
+    // What the lines asked about would take, on one line too.
+    try std.testing.expect(std.mem.find(u8, text.written(), "opts: struct { a: u8, b: u8 = '|', }") != null);
 }
 
 test "write: csv and tsv hold a long name and a long parameter type whole" {

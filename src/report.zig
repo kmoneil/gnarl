@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const baseline = @import("baseline.zig");
 const formats = @import("formats.zig");
+const Code = formats.Code;
 const functions = @import("functions.zig");
 const messages = @import("messages.zig");
 const Message = messages.Message;
@@ -446,36 +447,9 @@ fn writeMarkdownTable(w: *Writer, rows: []const Row) Writer.Error!void {
             const mark = std.mem.trimStart(u8, marker(row, column), " ");
             try w.print(" {d}{s}{s} |", .{ value(row, column), if (mark.len > 0) " " else "", mark });
         }
-        var buffer: [16]u8 = undefined;
-        try w.writeByte(' ');
-        try writeCode(w, row.path, std.mem.print(&buffer, ":{d}", .{row.line}) catch unreachable);
-        try w.writeAll(" | ");
-        try writeCode(w, row.name, "");
-        try w.writeAll(" |\n");
+        try w.print(" {f} | {f} |\n", .{ Code{ .text = row.path, .line = row.line }, Code{ .text = row.name } });
     }
     try w.writeByte('\n');
-}
-
-/// Writes `text` and `suffix` as one Markdown code span that a table cell
-/// can hold: fenced with one more backtick than the longest run in it, and
-/// each `|` escaped.
-fn writeCode(w: *Writer, text: []const u8, suffix: []const u8) Writer.Error!void {
-    var longest: usize = 0;
-    var run: usize = 0;
-    for (text) |c| {
-        run = if (c == '`') run + 1 else 0;
-        longest = @max(longest, run);
-    }
-    const pad = text.len > 0 and (text[0] == '`' or text[text.len - 1] == '`');
-    try w.splatByteAll('`', longest + 1);
-    if (pad) try w.writeByte(' ');
-    for (text) |c| {
-        if (c == '|') try w.writeByte('\\');
-        try w.writeByte(c);
-    }
-    try w.writeAll(suffix);
-    if (pad) try w.writeByte(' ');
-    try w.splatByteAll('`', longest + 1);
 }
 
 /// How many functions were measured and how many are over a limit, what
@@ -822,11 +796,4 @@ test "write: csv and tsv, a header and a row per function listed, read back" {
         try std.testing.expectEqualStrings("test \"a|b\"", table[3][4]);
         try std.testing.expectEqualStrings("", table[3][13]);
     }
-}
-
-test "writeCode: a backtick in the text takes a longer fence" {
-    var out: Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try writeCode(&out.writer, "test \"a `b`\"", "");
-    try std.testing.expectEqualStrings("``test \"a `b`\"``", out.written());
 }

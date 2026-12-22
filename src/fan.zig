@@ -18,6 +18,7 @@ const Writer = std.Io.Writer;
 
 const children = @import("children.zig");
 const formats = @import("formats.zig");
+const Code = formats.Code;
 const messages = @import("messages.zig");
 const Message = messages.Message;
 const report = @import("report.zig");
@@ -191,8 +192,8 @@ fn writeMarkdownRows(w: *Writer, listed: []const File) Writer.Error!void {
         "| fan-out | fan-in | modules | class | file |\n| ---: | ---: | ---: | --- | --- |\n");
     for (listed) |f| {
         try w.print("| {d} | {d} | {d} | {t} |", .{ f.fanOut(), f.fanIn(), f.modules.len, f.class });
-        if (globs) if (f.glob) |g| try w.print(" `{s}` |", .{g}) else try w.writeAll(" |");
-        try w.print(" `{s}` |\n", .{f.path});
+        if (globs) if (f.glob) |g| try w.print(" {f} |", .{Code{ .text = g }}) else try w.writeAll(" |");
+        try w.print(" {f} |\n", .{Code{ .text = f.path }});
     }
 }
 
@@ -319,6 +320,18 @@ test "write: csv and tsv hold every importer, however many" {
         try std.testing.expectEqual(299, std.mem.countScalar(u8, row[4], ' '));
         try std.testing.expect(std.mem.endsWith(u8, row[4], ".zig"));
     }
+}
+
+test "write: a path or glob holding a | or a backtick keeps its Markdown row whole" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try write(&out.writer, .md, &.{
+        .{ .path = "a|b.zig", .class = .hot, .glob = "a|*", .imports = &.{}, .modules = &.{} },
+        .{ .path = "c`d.zig", .imports = &.{}, .modules = &.{} },
+    }, .{ .version = "0.0.0" });
+    try formats.expectWholeTables(out.written());
+    try std.testing.expect(std.mem.find(u8, out.written(), "| `a\\|*` | `a\\|b.zig` |\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "| ``c`d.zig`` |\n") != null);
 }
 
 test "link and sort: fan-in from the files read, the most coupled first" {
