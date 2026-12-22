@@ -205,8 +205,7 @@ that is only `@compileError`; and an `if`, `switch`, `orelse` or `catch`
 on what is known, or an `and` or `or` with a side known. Known, from the
 source alone: a literal, a type, a `comptime` or `type` parameter and
 its fields, a local `const` of what is known, an `inline for`'s capture
-of it and an `inline` prong's tag, a container's `const` (not a `var`,
-nor an `extern const`),
+of it and an `inline` prong's tag, a container's `const` (no `extern`),
 `@import("builtin")`, the reflection builtins (`@typeInfo`, `@sizeOf`,
 `@hasDecl`), a comparison with a type, and operators of what is known.
 Not known: a call, and what else is read through another file's
@@ -284,9 +283,9 @@ lines are its own, and the fields and declarations of a type a function
 returns are no function's.
 
 Parameters leave out what is context rather than input: a leading self
-(a first parameter typed as the container, `@This()`, or a name the
-container gives `@This()`), and each `Allocator` or `Io`. Weighted
-parameters count a type parameter and an `anytype` twice: each is a
+(a first parameter that is the container, `@This()`, or a name it gives
+`@This()`, or a `*` or `?` of one, no slice), and each `Allocator`
+or `Io`. Weighted parameters count a type parameter and an `anytype` twice: each is a
 contract the signature does not spell out.
 
 | Code | params | weighted |
