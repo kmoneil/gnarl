@@ -227,8 +227,9 @@ the columns `path`, `line`, `end_line`, `column`, `name`, `kind`,
     - `depth`: how much of `cognitive` is for the depth its structures
       sit at.
     - `leaving`: each `return`, `break` or `continue` in the lines that
-      lands outside them (a `return` always does), which moved out with
-      them would need reworking:
+      lands outside them (a `return` always does), and each `defer` or
+      `errdefer` whose block goes on past them, which would run too
+      early. Moved out with them, each would need reworking:
       - `line`, `column`, `construct`: as for a branch.
     - `needs`: what the lines read that the function declares outside
       them (its parameters, locals and captures), which a function of
@@ -236,7 +237,9 @@ the columns `path`, `line`, `end_line`, `column`, `name`, `kind`,
       - `name`: the name.
       - `type`: its type where its declaration writes one; empty if not.
     - `gives`: what the lines assign or declare that is read after them,
-      which it would give back:
+      or before them on the next round of a loop they are in, which it
+      would give back. Setting a field or an element assigns the `var`
+      that holds it:
       - `name`, `type`: as for `needs`.
       - `why`: `assigned in the lines` or `declared in the lines`.
     - `extracted`: the lines moved into a function of their own, about,

@@ -271,13 +271,16 @@ fn isBlock(tree: *const Ast, node: Node.Index) bool {
     };
 }
 
-/// A `return`, `break` or `continue`, and where it lands.
+/// A `return`, `break` or `continue`, and where it lands; or a `defer` or
+/// `errdefer`, which runs where its block ends.
 pub const Jump = struct {
     token: Ast.TokenIndex,
-    /// As written: `return`, `break`, `continue :outer`.
+    /// As written: `return`, `break`, `continue :outer`, `defer`.
     construct: []const u8,
     /// The first and last tokens of the loop, labeled block or labeled
     /// switch it lands at; null for a `return`, which leaves the function.
+    /// For a `defer`, from it to the end of the last statement of its
+    /// block.
     target: ?[2]Ast.TokenIndex,
 
     /// Whether it is among the tokens `first` to `last` and lands outside
@@ -288,6 +291,12 @@ pub const Jump = struct {
         return t[0] < first or t[1] > last;
     }
 };
+
+/// Whether `construct`, a `Jump`'s, is a `defer` or an `errdefer`, which
+/// waits for its block to end rather than leaves anything.
+pub fn waits(construct: []const u8) bool {
+    return std.mem.endsWith(u8, construct, "defer");
+}
 
 /// Every jump in `function`'s own code, and where each lands. Allocated
 /// with `arena`.
@@ -324,7 +333,10 @@ const JumpWalk = struct {
             .fn_decl, .test_decl => {},
             .while_simple, .while_cont, .@"while", .for_simple, .@"for" => try w.loop(item),
             .@"switch", .switch_comma => try w.labeled(item, w.tree.fullSwitch(item.node).?.label_token),
-            .block_two, .block_two_semicolon, .block, .block_semicolon => try w.labeled(item, blockLabel(w.tree, item.node)),
+            .block_two, .block_two_semicolon, .block, .block_semicolon => {
+                try w.defers(item.node);
+                try w.labeled(item, blockLabel(w.tree, item.node));
+            },
             .@"break", .@"continue", .@"return" => try w.jump(item),
             else => try w.pushChildren(item.node, item.lander),
         }
@@ -342,6 +354,21 @@ const JumpWalk = struct {
         w.kids.clearRetainingCapacity();
         try children.append(w.arena, tree, item.node, &w.kids);
         for (w.kids.items) |kid| try w.stack.append(w.arena, .{ .node = kid, .lander = if (kid == body) l else item.lander });
+    }
+
+    /// The `defer`s and `errdefer`s that are statements of `block`.
+    fn defers(w: *JumpWalk, block: Node.Index) Allocator.Error!void {
+        const tree = w.tree;
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, block).?;
+        for (statements) |statement| switch (tree.nodeTag(statement)) {
+            .@"defer", .@"errdefer" => {
+                const token = tree.nodeMainToken(statement);
+                const end = tree.lastToken(statements[statements.len - 1]);
+                try w.out.append(w.arena, .{ .token = token, .construct = tree.tokenSlice(token), .target = .{ token, end } });
+            },
+            else => {},
+        };
     }
 
     fn labeled(w: *JumpWalk, item: JumpItem, label: ?Ast.TokenIndex) Allocator.Error!void {
@@ -576,6 +603,46 @@ test "jumps: where each lands, and which leave a range" {
     try std.testing.expectEqual(2, leaving.items.len);
     try std.testing.expectEqualStrings("5 continue :outer", leaving.items[0]);
     try std.testing.expectEqualStrings("6 return", leaving.items[1]);
+}
+
+test "a defer leaves the lines when its block runs on past them" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try testing.parse(arena,
+        \\fn f(gpa: Allocator, xs: []const u8) !void {
+        \\    var list: List = .empty;
+        \\    defer list.deinit(gpa);
+        \\    for (xs) |x| {
+        \\        const y = try open(x);
+        \\        errdefer y.close();
+        \\        try list.append(gpa, y);
+        \\    }
+        \\    try send(list);
+        \\}
+    );
+    const function = (try testing.functions.list(arena, &tree))[0];
+    const all = try jumps(arena, &tree, function.node);
+    var got: std.ArrayList(u8) = .empty;
+    for ([_][2]usize{ .{ 2, 8 }, .{ 2, 9 }, .{ 5, 6 }, .{ 5, 7 }, .{ 3, 3 } }) |range| {
+        var first: Ast.TokenIndex = 0;
+        while (tree.tokenLocation(0, first).line + 1 < range[0]) first += 1;
+        var last = first;
+        while (tree.tokenLocation(0, last + 1).line + 1 <= range[1]) last += 1;
+        try got.print(arena, "{d}-{d}:", .{ range[0], range[1] });
+        for (all) |j| if (j.leaves(first, last)) try got.print(arena, " {s}", .{j.construct});
+        try got.append(arena, '\n');
+    }
+    // Lines 2-8 leave out line 9, which reads the list the defer frees;
+    // 5-7 are the whole of the loop's body, whose errdefer ends with them.
+    try std.testing.expectEqualStrings(
+        \\2-8: defer
+        \\2-9:
+        \\5-6: errdefer
+        \\5-7:
+        \\3-3: defer
+        \\
+    , got.items);
 }
 
 test "extracted: the structures as much shallower as the range's outermost sit deep" {

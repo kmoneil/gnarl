@@ -181,7 +181,8 @@ pub const Range = struct {
     /// The deepest level a construct in the lines opens.
     nesting: u32,
     /// Each `return`, `break` or `continue` in the lines that lands outside
-    /// them: moved out with them, it would need reworking.
+    /// them, and each `defer` or `errdefer` whose block goes on past them:
+    /// moved out with them, it would need reworking.
     leaving: []const Leaving,
     /// What the lines read that the function declares outside them: what
     /// a function of their own would take.
@@ -866,7 +867,7 @@ fn putRange(row: Item, metric: []const u8, range: Range) Writer.Error!void {
     var buffer: [24]u8 = undefined;
     const at = std.mem.print(&buffer, "{d}-{d}", .{ range.first_line, range.last_line }) catch unreachable;
     inline for (.{ "cyclomatic", "cognitive", "depth", "lines", "nesting" }) |field| try row.put(metric, field, at, @field(range, field), "");
-    for (range.leaving) |l| try row.putAt(metric, l.construct, l.line, l.column, 1, "leaves the lines");
+    for (range.leaving) |l| try row.putAt(metric, l.construct, l.line, l.column, 1, if (regions.waits(l.construct)) "runs after the lines" else "leaves the lines");
     for (range.needs) |n| try row.put(metric, "needs", at, 1, n.name);
     for (range.gives) |g| try row.put(metric, "gives", at, 1, g.name);
     inline for (.{ "cyclomatic", "cognitive", "nesting", "params" }) |field| try row.put(metric, "helper." ++ field, at, @field(range.extracted.helper, field), "");
@@ -950,7 +951,17 @@ fn writeSuggestion(w: *Writer, e: Explanation, s: Range) Writer.Error!void {
     const x = s.extracted;
     try w.print("a function of cyclomatic {d}, cognitive {d}, params {d}; {s} keeps cyclomatic {d}, cognitive {d}", .{ x.helper.cyclomatic, x.helper.cognitive, x.helper.params, e.name, x.rest.cyclomatic, x.rest.cognitive });
     for (s.gives, 0..) |g, i| try w.print("{s}{s}", .{ if (i == 0) "; gives back " else ", ", g.name });
-    if (s.leaving.len > 0) try w.print("; {d} jump{s} leave{s} it", .{ s.leaving.len, if (s.leaving.len == 1) "" else "s", if (s.leaving.len == 1) "s" else "" });
+    const waiting = countWaiting(s.leaving);
+    const jumping = s.leaving.len - waiting;
+    if (jumping > 0) try w.print("; {d} jump{s} leave{s} it", .{ jumping, if (jumping == 1) "" else "s", if (jumping == 1) "s" else "" });
+    if (waiting > 0) try w.print("; {d} defer{s} would run too early", .{ waiting, if (waiting == 1) "" else "s" });
+}
+
+/// How many of `leaving` are a `defer` or an `errdefer`.
+fn countWaiting(leaving: []const Leaving) usize {
+    var n: usize = 0;
+    for (leaving) |l| n += @intFromBool(regions.waits(l.construct));
+    return n;
 }
 
 /// The regions as a report lists them: each that adds something, and
@@ -1087,11 +1098,30 @@ fn writeRangeText(w: *Writer, e: Explanation, r: Range) Writer.Error!void {
     try w.writeByte('\n');
 }
 
-/// The jumps that leave a range, each where it is, or that none does.
+/// The jumps that leave a range, each where it is, or that none does; and
+/// each `defer` in it that waits for more than the range.
 fn writeLeaving(w: *Writer, leaving: []const Leaving) Writer.Error!void {
-    if (leaving.len == 0) return w.writeAll("no return, break or continue leaves those lines");
-    try w.print("{d} jump{s} leave{s} those lines and would need reworking if they moved: ", .{ leaving.len, if (leaving.len == 1) "" else "s", if (leaving.len == 1) "s" else "" });
-    for (leaving, 0..) |l, i| try w.print("{s}{s} at {d}:{d}", .{ if (i == 0) "" else ", ", l.construct, l.line, l.column });
+    const waiting = countWaiting(leaving);
+    const jumping = leaving.len - waiting;
+    if (jumping == 0) {
+        try w.writeAll("no return, break or continue leaves those lines");
+    } else {
+        try w.print("{d} jump{s} leave{s} those lines and would need reworking if they moved: ", .{ jumping, if (jumping == 1) "" else "s", if (jumping == 1) "s" else "" });
+        try writeEach(w, leaving, false);
+    }
+    if (waiting == 0) return;
+    try w.print("; {d} defer{s} run{s} when a block that goes on past them ends, and would run too early if they moved: ", .{ waiting, if (waiting == 1) "" else "s", if (waiting == 1) "s" else "" });
+    try writeEach(w, leaving, true);
+}
+
+/// Where each of `leaving` is, of those that wait or of those that jump.
+fn writeEach(w: *Writer, leaving: []const Leaving, waiting: bool) Writer.Error!void {
+    var first = true;
+    for (leaving) |l| {
+        if (regions.waits(l.construct) != waiting) continue;
+        try w.print("{s}{s} at {d}:{d}", .{ if (first) "" else ", ", l.construct, l.line, l.column });
+        first = false;
+    }
 }
 
 /// A parameter as its row's item: `name: type`.
@@ -1966,4 +1996,31 @@ test "a labeled switch decided at compile time is named at its keyword by each m
     try std.testing.expect(std.mem.find(u8, text, "switch at 2:17 opens no level") != null);
     try std.testing.expect(std.mem.find(u8, text, "2:17  comptime switch") != null);
     try std.testing.expect(std.mem.find(u8, text, "2:12") == null);
+}
+
+test "a defer whose block goes on past the lines is said apart from the jumps, in text, csv and a suggestion" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const e = (try explainSource(arena,
+        \\fn f(gpa: Allocator, xs: []const u8) !usize {
+        \\    var list: List = .empty;
+        \\    defer list.deinit(gpa);
+        \\    errdefer note();
+        \\    if (xs.len == 0) return 0;
+        \\    return list.items.len;
+        \\}
+    , &.{ "a.zig:2-3", "a.zig:3-5" })).explanations;
+    var out: Writer.Allocating = .init(arena);
+    try writeLeaving(&out.writer, e[0].range.?.leaving);
+    try std.testing.expectEqualStrings("no return, break or continue leaves those lines; 1 defer runs when a block that goes on past them ends, and would run too early if they moved: defer at 3:5", out.written());
+    out.clearRetainingCapacity();
+    try writeLeaving(&out.writer, e[1].range.?.leaving);
+    try std.testing.expectEqualStrings("1 jump leaves those lines and would need reworking if they moved: return at 5:22; 2 defers run when a block that goes on past them ends, and would run too early if they moved: defer at 3:5, errdefer at 4:5", out.written());
+    out.clearRetainingCapacity();
+    try writeSuggestion(&out.writer, e[1], e[1].range.?);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "; 1 jump leaves it; 2 defers would run too early"));
+    out.clearRetainingCapacity();
+    try write(&out.writer, .csv, e[0..1], .{ .version = "0.0.0" });
+    try std.testing.expect(std.mem.find(u8, out.written(), "range,defer,3:5,1,runs after the lines") != null);
 }
