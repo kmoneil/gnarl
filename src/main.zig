@@ -184,7 +184,7 @@ fn command(init: std.process.Init, stdout_writer: *Io.File.Writer) !u8 {
     // Everything said on stderr, kept for the documents that carry it.
     var said: messages.Messages = .{ .arena = arena };
     const settings = try loadConfig(init.gpa, arena, init.io, cwd, run.config, &said) orelse
-        return stopEarly(stdout_writer, run, said.items.items);
+        return stopEarly(arena, stdout_writer, run, said.items.items);
     const refusal = try judgedOtherwise(arena, run, settings, &said);
     const c: Context = .{
         .gpa = init.gpa,
@@ -198,10 +198,12 @@ fn command(init: std.process.Init, stdout_writer: *Io.File.Writer) !u8 {
     };
     if (refusal) |r| return refuseCheck(c, r);
     try noteOutside(c);
-    if (run.diff) |ref| return runDiff(c, ref);
-    if (run.explain.len > 0) return runExplain(c);
-    if (run.files) return runFiles(c);
-    return runReport(c);
+    return switch (run.mode()) {
+        .diff => |ref| runDiff(c, ref),
+        .explain => runExplain(c),
+        .files => runFiles(c),
+        .report => runReport(c),
+    };
 }
 
 /// `run` with each path given that leads into the current directory as one
@@ -517,7 +519,7 @@ fn runReport(c: Context) !u8 {
     const held: ?Held = if (c.run.check) switch (try loadBaseline(c.arena, c.io, c.cwd, c.run.baseline, c.said)) {
         .none => null,
         .held => |h| h,
-        .failed => return stopEarly(c.stdout_writer, c.run, c.said.items.items),
+        .failed => return stopEarly(c.arena, c.stdout_writer, c.run, c.said.items.items),
     } else null;
     const m = try measureRows(c);
     const measured = m.measured;
@@ -670,23 +672,28 @@ fn diffFile(c: Context, scratch: std.mem.Allocator, ref: []const u8, file: diff.
 }
 
 /// When a configuration or baseline cannot be used, a document that
-/// carries everything still says so on stdout, with nothing measured.
-fn stopEarly(stdout_writer: *Io.File.Writer, run: Run, said: []const messages.Message) !u8 {
+/// carries everything still says so on stdout: the one the run would have
+/// written, with nothing measured.
+fn stopEarly(arena: std.mem.Allocator, stdout_writer: *Io.File.Writer, run: Run, said: []const messages.Message) !u8 {
     const status: u8 = 2;
     if (run.format != .json and run.format != .xml) return status;
-    const out = &stdout_writer.interface;
-    if (run.explain.len > 0) {
-        explain.write(out, run.format, &.{}, .{ .version = build_options.version, .messages = said }) catch |err| return closedEarly(err, stdout_writer, status);
-    } else {
-        report.write(out, run.format, &.{}, .{ .rows = &.{} }, .{
-            .version = build_options.version,
-            .files = 0,
-            .classes = .defaults,
-            .messages = said,
-        }) catch |err| return closedEarly(err, stdout_writer, status);
-    }
-    out.flush() catch |err| return closedEarly(err, stdout_writer, status);
+    var stopped = run;
+    if (run.diff) |ref| stopped.diff = try utf8.mended(arena, ref);
+    writeNothing(&stdout_writer.interface, stopped, said) catch |err| return closedEarly(err, stdout_writer, status);
     return status;
+}
+
+/// Writes the document of `run`, whose text is mended, with nothing in it
+/// but what was `said`.
+fn writeNothing(out: *Io.Writer, run: Run, said: []const messages.Message) Io.Writer.Error!void {
+    const version = build_options.version;
+    switch (run.mode()) {
+        .diff => |ref| try diff.write(out, run.format, &.{}, .{ .version = version, .ref = ref, .files = 0, .classes = .defaults, .messages = said }),
+        .explain => try explain.write(out, run.format, &.{}, .{ .version = version, .messages = said }),
+        .files => try fan.write(out, run.format, &.{}, .{ .version = version, .messages = said }),
+        .report => try report.write(out, run.format, &.{}, .{ .rows = &.{} }, .{ .version = version, .files = 0, .classes = .defaults, .check = .{ .asked = run.check }, .messages = said }),
+    }
+    try out.flush();
 }
 
 const Held = struct {
@@ -1026,7 +1033,7 @@ fn refuseCheck(c: Context, refusal: Refusal) !u8 {
         .text = try c.arena.print("{s}: --check holds code only to the gnarl it asks for", .{refusal.asks}),
         .more = more.items,
     });
-    return stopEarly(c.stdout_writer, c.run, c.said.items.items);
+    return stopEarly(c.arena, c.stdout_writer, c.run, c.said.items.items);
 }
 
 /// How many changed entries a refusal names; --dry-run names every one.
@@ -1178,6 +1185,16 @@ const Run = struct {
     diff: ?[]const u8 = null,
     /// List files and their imports rather than functions.
     files: bool = false,
+
+    /// What a run writes, each a document of its own; the commit is
+    /// --diff's.
+    const Mode = union(enum) { diff: []const u8, explain, files, report };
+
+    fn mode(r: Run) Mode {
+        if (r.diff) |ref| return .{ .diff = ref };
+        if (r.explain.len > 0) return .explain;
+        return if (r.files) .files else .report;
+    }
 
     /// Whether an option only the report takes is given.
     fn reportOnly(r: Run) bool {
@@ -2584,6 +2601,79 @@ test "a configuration that cannot be used is an error, and nothing is measured" 
     try std.testing.expectEqualStrings("unexpected field 'hott'", doc.value.errors[0].text);
     try std.testing.expectEqual(5, doc.value.errors[0].column.?);
     try std.testing.expectEqualStrings("supported: 'gnarl', 'hot', 'normal', 'cold', 'exclude', 'thresholds'", doc.value.notes[0].text);
+}
+
+test "a run that cannot start writes the document it would have written, with nothing in it" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try walk.needGit(arena, io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try proj.writeFile(io, .{ .sub_path = "a.zig", .data = "fn a() void {}\n" });
+    try proj.writeFile(io, .{ .sub_path = "bad.txt", .data = "not a baseline\n" });
+    try runGit(arena, proj, &.{ "init", "-q" });
+    try commitAll(arena, proj);
+
+    const config_error: []const []const u8 = &.{ "--config", "nope.zon" };
+    for ([_]struct { []const []const u8, []const []const u8 }{
+        .{ &.{"."}, config_error },
+        .{ &.{ "--explain", "a.zig:1" }, config_error },
+        .{ &.{ "--files", "." }, config_error },
+        .{ &.{ "--diff", "HEAD" }, config_error },
+        .{ &.{ "--check", "." }, &.{ "--baseline", "bad.txt" } },
+    }) |case| {
+        errdefer std.debug.print("gnarl {s}\n", .{case[0][0]});
+        // The keys and, null aside, the kinds of what each holds.
+        const ran, const stopped = .{
+            try runDocument(arena, proj, &.{case[0]}, 0),
+            try runDocument(arena, proj, &.{ case[1], case[0] }, 2),
+        };
+        try std.testing.expectEqual(ran.count(), stopped.count());
+        for (ran.keys(), ran.values()) |key, value| {
+            const other = stopped.get(key) orelse return error.TestExpectedEqual;
+            if (value != .null and other != .null) try std.testing.expectEqual(std.meta.activeTag(value), std.meta.activeTag(other));
+        }
+        try std.testing.expectEqual(1, stopped.get("errors").?.array.items.len);
+        if (ran.get("ref")) |ref| try std.testing.expectEqualStrings(ref.string, stopped.get("ref").?.string);
+        if (ran.get("check")) |check| try std.testing.expectEqual(check.object.get("asked").?.bool, stopped.get("check").?.object.get("asked").?.bool);
+
+        // As xml, the same elements.
+        try std.testing.expectEqualStrings(try runXml(arena, proj, &.{case[0]}), try runXml(arena, proj, &.{ case[1], case[0] }));
+    }
+}
+
+/// The json document gnarl writes in `dir`, given each of `args`; it must
+/// exit with `status`.
+fn runDocument(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const []const u8, status: u8) !std.json.ObjectMap {
+    const r = try runGnarl(dir, try std.mem.concat(arena, []const u8, &.{ &.{"--json"}, try std.mem.concat(arena, []const u8, args) }));
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = status }, r.term);
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, try arena.dupe(u8, r.stdout), .{})).object;
+}
+
+/// The names of the attributes of the xml document gnarl writes in `dir`,
+/// given each of `args`, and of the elements just inside it.
+fn runXml(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const []const u8) ![]const u8 {
+    const r = try runGnarl(dir, try std.mem.concat(arena, []const u8, &.{ &.{ "--format", "xml" }, try std.mem.concat(arena, []const u8, args) }));
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    var names: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "<gnarl")) {
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            while (words.next()) |word| if (std.mem.findScalar(u8, word, '=')) |eq| try names.print(arena, "{s} ", .{word[0..eq]});
+        }
+        const inside = std.mem.cutPrefix(u8, line, "  <") orelse continue;
+        if (inside[0] != '/') try names.print(arena, "<{s}> ", .{inside[0..std.mem.findAny(u8, inside, " />").?]});
+    }
+    return names.items;
 }
 
 test "complexity.zon's .gnarl: a gnarl that counts otherwise will not --check, and warns on the rest" {
