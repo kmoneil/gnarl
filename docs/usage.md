@@ -54,6 +54,13 @@ Hidden files and directories, `zig-out` and `zig-pkg` are skipped unless
 named outright. So is a symbolic link: what it leads to is read where it
 is.
 
+Paths are printed relative to the current directory, and the globs of
+`complexity.zon` and the entries of a baseline are written that way. A path
+that leads into the current directory is the same path however it is given:
+`src`, `$PWD/src` or `../project/src`. One that leads elsewhere is read,
+and a note says that a class, an exclude or a baseline applies there only
+where it names the file by the path given.
+
 A file or a directory that cannot be opened is named on stderr, the rest
 is read, and the exit status is 2. When git cannot say what it ignores, as
 when a container runs gnarl on a repository another user owns, nothing is

@@ -174,8 +174,9 @@ one). gnarl still reports what it could read.
   extracting an inner loop bring it down most.
 - `try` adds nothing, so a function of many `try`s can score 1; the
   explanation lists them, adding 0, to show they were seen.
-- Paths are as gnarl prints them, relative to the current directory:
-  pass `--explain` and `--function` the same form.
+- Paths are printed relative to the current directory; one given whole
+  that leads into it is the same path. Run gnarl where `complexity.zon`
+  is: its globs do not reach a path outside.
 - `--exclude <path>` skips a file or directory; hidden directories,
   `zig-out` and `zig-pkg` are always skipped. In a git work tree, what
   git ignores is skipped too, unless named outright; `--no-ignore` reads

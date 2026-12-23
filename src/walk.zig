@@ -181,6 +181,40 @@ pub const Excludes = struct {
     }
 };
 
+/// `arg`, a path given relative to `base` or absolute, as one inside `base`
+/// when it leads there: `.` for `base` itself. So a path under it is one
+/// string however it was spelled, whole, out through `..` and back, or by
+/// way of a link to `base`. One that leads elsewhere, or that never left
+/// `base`, is as it was given.
+pub fn fromBase(arena: Allocator, io: Io, base: Io.Dir, arg: []const u8) (Allocator.Error || Io.Cancelable)![]const u8 {
+    if (!try outside(arena, arg)) return arg;
+    const here = base.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return arg,
+    };
+    const whole = try std.Io.Dir.path.resolveAlloc(arena, &.{ here, arg });
+    // The directory on the way to it that is `base`.
+    var parts = std.Io.Dir.path.componentIterator(whole);
+    while (parts.next()) |part| {
+        const real = Io.Dir.cwd().realPathFileAlloc(io, part.path, arena) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, real, here)) continue;
+        return if (part.path.len == whole.len) "." else whole[part.path.len + 1 ..];
+    }
+    return arg;
+}
+
+/// Whether `arg` is written as leading out of the directory it is relative
+/// to: absolute, or through `..`.
+pub fn outside(arena: Allocator, arg: []const u8) Allocator.Error!bool {
+    const clean = try std.Io.Dir.path.resolveAlloc(arena, &.{arg});
+    if (std.Io.Dir.path.isAbsolute(clean)) return true;
+    const rest = std.mem.cutPrefix(u8, clean, "..") orelse return false;
+    return rest.len == 0 or std.Io.Dir.path.isSep(rest[0]);
+}
+
 /// Whether one of `globs` matches `path`, or a directory it is in that is
 /// below `root`, the path named that it was found under. `path` itself,
 /// named outright, is never globbed.
@@ -532,6 +566,48 @@ test "collect: in a git work tree, what git ignores is left out; named outright,
     try quietly(arena, io, tmp.dir, "proj", .{}, &files, .{ .git = false });
     sortUnique(&files);
     try expectPaths(arena, &.{ "proj/_tmp/b.zig", "proj/a.zig", "proj/kept/forced.zig", "proj/sub/c.zig" }, files.items);
+}
+
+test "fromBase: a path that leads into the directory is relative to it, however it is spelled" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "proj/src");
+    try tmp.dir.createDirPath(io, "project");
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    const whole = try proj.realPathFileAlloc(io, ".", arena);
+
+    for ([_][2][]const u8{
+        .{ whole, "." },
+        .{ try std.Io.Dir.path.join(arena, &.{ whole, "src", "a.zig" }), "src/a.zig" },
+        .{ try std.Io.Dir.path.join(arena, &.{ whole, "..", "proj", "src" }), "src" },
+        .{ "../proj", "." },
+        .{ "../proj/src/a.zig", "src/a.zig" },
+        .{ "src/../../proj/src", "src" },
+        // Never outside: as given.
+        .{ "./src/", "./src/" },
+        .{ "..a/b.zig", "..a/b.zig" },
+        // Elsewhere: as given.
+        .{ "..", ".." },
+        .{ "../project/a.zig", "../project/a.zig" },
+        .{ "../nowhere/a.zig", "../nowhere/a.zig" },
+    }) |case| {
+        const got = try fromBase(arena, io, proj, case[0]);
+        errdefer std.debug.print("given {s}\n", .{case[0]});
+        const native = if (std.mem.eql(u8, case[0], case[1])) case[1] else try std.Io.Dir.path.resolveAlloc(arena, &.{case[1]});
+        try std.testing.expectEqualStrings(native, got);
+    }
+
+    for ([_][]const u8{ whole, "..", "../proj", "src/../.." }) |arg| try std.testing.expect(try outside(arena, arg));
+    for ([_][]const u8{ ".", "src/..", "..a/b.zig", "..." }) |arg| try std.testing.expect(!try outside(arena, arg));
+
+    // By way of a link to it. Windows lets few accounts make one.
+    tmp.dir.symLink(io, "proj", "link", .{ .is_directory = true }) catch return;
+    try std.testing.expectEqualStrings("src", try fromBase(arena, io, proj, "../link/src"));
 }
 
 test "skipped: hidden files, and what is inside a directory the walk leaves" {

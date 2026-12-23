@@ -31,12 +31,16 @@ pub const Selector = union(enum) {
     };
 
     pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!Selector {
-        if (std.mem.findScalarLast(u8, text, ':')) |colon| {
-            if (colon > 0) if (lineOrRange(text[colon + 1 ..])) |lines| {
-                return .{ .at = .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{text[0..colon]}), .line = lines[0], .last = lines[1] } };
-            };
-        }
-        return .{ .name = try mended(arena, text) };
+        const path = pathIn(text) orelse return .{ .name = try mended(arena, text) };
+        const lines = lineOrRange(text[path.len + 1 ..]).?;
+        return .{ .at = .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{path}), .line = lines[0], .last = lines[1] } };
+    }
+
+    /// The path of `text` when it is a `path:line` or a `path:A-B`; null
+    /// for a name.
+    pub fn pathIn(text: []const u8) ?[]const u8 {
+        const colon = std.mem.findScalarLast(u8, text, ':') orelse return null;
+        return if (colon > 0 and lineOrRange(text[colon + 1 ..]) != null) text[0..colon] else null;
     }
 };
 
