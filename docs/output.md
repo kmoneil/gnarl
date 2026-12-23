@@ -275,8 +275,9 @@ source alone cannot place, and which gnarl lists rather than follows.
   - `modules`: the modules it imports, each once.
 
 In csv and tsv, the columns are `path`, `fan_out`, `fan_in`, the lists
-`imports`, `imported_by` and `modules`, each separated by spaces, then
-`class` and `glob` (empty for none). The text and Markdown tables have a
+`imports`, `imported_by` and `modules`, each separated by spaces (json and
+xml keep a path with a space in it whole), then `class` and `glob` (empty
+for none). The text and Markdown tables have a
 `class` column, and a `glob` column when some file listed has one.
 
 ## A diff

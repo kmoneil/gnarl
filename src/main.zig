@@ -53,8 +53,9 @@ const usage = synopsis ++
     \\with a type parameter and an anytype counted twice). One row per
     \\function over a threshold, worst first, and a summary of them all;
     \\a number over its warning threshold is marked !, over its critical
-    \\one !!. Hidden files and directories, zig-out and zig-pkg are
-    \\skipped, and in a git work tree what git ignores, unless the file or
+    \\one !!. Hidden files and directories, zig-out, zig-pkg and zig-cache
+    \\are skipped, and in a git work tree what git ignores and any
+    \\repository inside it (a submodule, a clone), unless the file or
     \\directory is named outright. So is a symbolic link: what it leads to
     \\is read where it is.
     \\
@@ -414,7 +415,7 @@ fn collectPath(c: Context, arg: []const u8, files: *std.ArrayList([]const u8)) !
     // Listing nothing would read exactly like a directory with no
     // functions in it, unless what kept it from being listed was said.
     if (files.items.len == before and c.said.errors() == errors) {
-        try c.said.fail(arg, "no .zig file to read (hidden files and directories, zig-out, zig-pkg, excluded paths and what git ignores are skipped)", .{});
+        try c.said.fail(arg, "no .zig file to read (hidden files and directories, zig-out, zig-pkg, zig-cache, excluded paths and what git ignores are skipped)", .{});
     }
 }
 
@@ -973,7 +974,7 @@ fn sayFailures(check: report.Check) void {
     const first = check.failures[0];
     const n = baseline.functionsFailing(check.failures);
     const path = check.baseline orelse {
-        std.debug.print("gnarl: --check: {d} function{s} over a critical threshold; gnarl --explain {s}:{d} says why the worst scores what it does\n", .{ n, plural(n), first.path, first.line });
+        std.debug.print("gnarl: --check: {d} function{s} over a critical threshold; gnarl --explain {f} says why the worst scores what it does\n", .{ n, plural(n), Named{ .path = first.path, .line = first.line } });
         return;
     };
     std.debug.print("gnarl: --check: {d} function{s} fail{s} against {s}:", .{ n, plural(n), if (n == 1) "s" else "", path });
@@ -987,7 +988,34 @@ fn sayFailures(check: report.Check) void {
             } else std.debug.print("{t} {d}, over the critical limit {d}, which its baseline ({d}) was not", .{ f.metric, f.value, f.limit, b });
         } else std.debug.print("{t} {d}, over the critical limit {d}; not in the baseline", .{ f.metric, f.value, f.limit });
     }
-    std.debug.print("\ngnarl --explain {s}:{d} says why the first scores what it does\n", .{ first.path, first.line });
+    std.debug.print("\ngnarl --explain {f} says why the first scores what it does\n", .{Named{ .path = first.path, .line = first.line }});
+}
+
+/// A function as an argument, `path:line`, to paste into a shell: quoted
+/// when the path holds what a shell reads otherwise.
+const Named = struct {
+    path: []const u8,
+    line: u32,
+
+    pub fn format(n: Named, w: *Io.Writer) Io.Writer.Error!void {
+        const plain = for (n.path) |c| {
+            if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "/\\._-+,=@%:", c) == null and c < 0x80) break false;
+        } else true;
+        if (plain) return w.print("{s}:{d}", .{ n.path, n.line });
+        try w.writeByte('\'');
+        for (n.path) |c| if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+        try w.print(":{d}'", .{n.line});
+    }
+};
+
+test Named {
+    var buffer: [64]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "src/a-b_c.zig", "src/a-b_c.zig:7" },
+        .{ "src/ü.zig", "src/ü.zig:7" },
+        .{ "my dir/a.zig", "'my dir/a.zig:7'" },
+        .{ "it's/$a.zig", "'it'\\''s/$a.zig:7'" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try std.mem.print(&buffer, "{f}", .{Named{ .path = case[0], .line = 7 }}));
 }
 
 fn contains(items: []const []const u8, item: []const u8) bool {
@@ -3122,8 +3150,8 @@ test "a path that is missing or holds no .zig file is an error" {
         \\
     ++ thresholds_line,
         \\gnarl: nope: no such file or directory
-        \\gnarl: empty: no .zig file to read (hidden files and directories, zig-out, zig-pkg, excluded paths and what git ignores are skipped)
-        \\gnarl: gen: no .zig file to read (hidden files and directories, zig-out, zig-pkg, excluded paths and what git ignores are skipped)
+        \\gnarl: empty: no .zig file to read (hidden files and directories, zig-out, zig-pkg, zig-cache, excluded paths and what git ignores are skipped)
+        \\gnarl: gen: no .zig file to read (hidden files and directories, zig-out, zig-pkg, zig-cache, excluded paths and what git ignores are skipped)
         \\
     );
 }

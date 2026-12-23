@@ -178,9 +178,10 @@ that cannot be written. gnarl still reports what it could read.
   that leads into it is the same path. Run gnarl where `complexity.zon`
   is: its globs do not reach a path outside.
 - `--exclude <path>` skips a file or directory; hidden directories,
-  `zig-out` and `zig-pkg` are always skipped. In a git work tree, what
-  git ignores is skipped too, unless named outright; `--no-ignore` reads
-  it. A file you expect and do not see may be ignored.
+  `zig-out`, `zig-pkg` and `zig-cache` are always skipped. In a git work
+  tree, what git ignores and a submodule are skipped too, unless named
+  outright; `--no-ignore` reads both. A file you expect and do not see
+  may be ignored.
 - `gnarl --help` prints every flag and `gnarl --version` the version (the
   json's `gnarl`); `gnarl skill --install <dir>` writes
   `<dir>/gnarl/SKILL.md`, which has the agent run `gnarl skill`, so it
