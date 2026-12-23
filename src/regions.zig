@@ -104,8 +104,8 @@ pub const Sum = struct {
     }
 
     fn addCost(s: *Sum, c: cognitive.Cost) void {
-        s.cognitive += c.adds;
-        s.depth += c.depth;
+        s.cognitive +|= c.adds;
+        s.depth +|= c.depth;
         if (!c.structure) return;
         s.structures += 1;
         s.base = least(s.base, c.depth);
@@ -188,7 +188,7 @@ fn dominant(regions: []const Region) ?usize {
     var cognitive_total: u32 = 0;
     var cyclomatic_total: u32 = 0;
     for (regions) |r| {
-        cognitive_total += r.sum.cognitive;
+        cognitive_total +|= r.sum.cognitive;
         cyclomatic_total += r.sum.cyclomatic;
     }
     const by_cognitive = cognitive_total > 0;
@@ -196,7 +196,7 @@ fn dominant(regions: []const Region) ?usize {
     if (total == 0) return null;
     for (regions, 0..) |r, i| {
         const weight = if (by_cognitive) r.sum.cognitive else r.sum.cyclomatic;
-        if (4 * weight >= 3 * total and r.node != null) return i;
+        if (@as(u64, 4) * weight >= @as(u64, 3) * total and r.node != null) return i;
     }
     return null;
 }
@@ -461,7 +461,7 @@ pub const Extracted = struct {
         return .{
             .helper = .{
                 .cyclomatic = 1 + range.cyclomatic,
-                .cognitive = range.cognitive - base * range.structures,
+                .cognitive = range.cognitive -| base *| range.structures,
                 .nesting = range.nesting -| (range.level orelse 0),
             },
             // The call stays, a line of its own.
@@ -483,6 +483,20 @@ const testing = struct {
         return tree;
     }
 };
+
+test "sums past what a u32 holds stay at the most it holds, and what is made of them in range" {
+    const most = std.math.maxInt(u32);
+    var s: Sum = .{ .cognitive = most - 1, .depth = most - 1 };
+    s.addCost(.{ .token = 0, .construct = "if", .adds = 5, .depth = 4, .structure = true });
+    try std.testing.expectEqual(most, s.cognitive);
+    try std.testing.expectEqual(most, s.depth);
+    s.structures = most;
+    const e: Extracted = .of(s, .{ .cyclomatic = 1, .cognitive = most, .lines = 1 });
+    try std.testing.expectEqual(0, e.helper.cognitive);
+    try std.testing.expectEqual(0, e.rest.cognitive);
+    const region: Region = .{ .node = .root, .first = 0, .last = 0, .statements = 1, .sum = s, .level = 0 };
+    try std.testing.expectEqual(0, dominant(&.{ region, region }));
+}
 
 test "a body's regions add up to the function's totals" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);

@@ -350,6 +350,42 @@ pub fn isContainer(tag: Node.Tag) bool {
     };
 }
 
+/// Whether the `catch` or `orelse` `node` has a handler, a path of its
+/// own: not `unreachable`, which says that there is no such path, nor for
+/// a `catch` an empty block, which drops the error.
+pub fn handles(tree: *const Ast, node: Node.Index) bool {
+    const handler = tree.nodeData(node).node_and_node[1];
+    if (tree.nodeTag(handler) == .unreachable_literal) return false;
+    if (tree.nodeTag(node) == .@"orelse") return true;
+    var buffer: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&buffer, handler) orelse return true;
+    return statements.len > 0;
+}
+
+test "handles: all but unreachable, and an empty block for a catch" {
+    const gpa = std.testing.allocator;
+    for ([_]struct { [:0]const u8, bool }{
+        .{ "const a = b orelse unreachable;", false },
+        // A path of its own that does nothing: a null is not an error
+        // dropped.
+        .{ "const a = b orelse {};", true },
+        .{ "const a = b orelse 0;", true },
+        .{ "const a = b catch unreachable;", false },
+        .{ "const a = b catch {};", false },
+        .{ "const a = b catch |e| {};", false },
+        .{ "const a = b catch { c(); };", true },
+        .{ "const a = b catch { c(); d(); e(); };", true },
+        .{ "const a = b catch return;", true },
+    }) |case| {
+        var tree = try Ast.parse(gpa, case[0], .{});
+        defer tree.deinit(gpa);
+        try std.testing.expectEqual(0, tree.errors.len);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const node = tree.fullVarDecl(tree.rootDecls()[0]).?.ast.init_node.unwrap().?;
+        try std.testing.expectEqual(case[1], handles(&tree, node));
+    }
+}
+
 test "returnedType: the container a return gives, whatever its kind; nothing else" {
     const gpa = std.testing.allocator;
     const source =
@@ -492,7 +528,14 @@ test "every node is reached from the root exactly once, in source that has a nod
         defer tree.deinit(gpa);
         try std.testing.expectEqual(0, tree.errors.len);
         try expectReachesAll(gpa, &tree);
-        for (tree.nodes.items(.tag)) |tag| seen.insert(tag);
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            seen.insert(tag);
+            var buffer: [2]Node.Index = undefined;
+            errdefer std.debug.print("a {t}\n", .{tag});
+            // The file is a struct, which nothing in it declares.
+            const declares = tag != .root and tree.fullContainerDecl(&buffer, @fromBackingInt(@intCast(i))) != null;
+            try std.testing.expectEqual(declares, isContainer(tag));
+        }
     }
     // One a later Zig adds has no source here until some is written.
     var missing = false;
