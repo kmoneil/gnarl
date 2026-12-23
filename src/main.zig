@@ -10,6 +10,7 @@ const test_options = @import("test_options");
 const baseline = @import("baseline.zig");
 const config = @import("config.zig");
 const counting = @import("counting.zig");
+const decimal = @import("decimal.zig");
 const diff = @import("diff.zig");
 const explain = @import("explain.zig");
 const fan = @import("fan.zig");
@@ -143,6 +144,7 @@ const usage = synopsis ++
     \\                    that stderr says, versioned); csv or tsv (a header,
     \\                    then a row per function, or per explained item).
     \\  --json            The same as --format json.
+    \\  --                Take each argument after it as a path: -x.zig, say.
     \\
     \\Exit status: 0 if every file was read (and, with --check, nothing
     \\fails it); 1 if --check found what does; 2 on a usage error, a
@@ -1212,8 +1214,8 @@ const Run = struct {
         }
         if (r.check and r.update_baseline) return "--update-baseline writes the baseline and --check holds to it: one at a time";
         if (r.dry_run and !r.update_baseline) return "--dry-run is for --update-baseline: it says what that would change, and writes nothing";
-        if (r.diff != null and (r.reportOnly() or r.baselineFlags() or r.explain.len > 0)) {
-            return "--diff takes paths, --exclude, --config and --format; not --check, --explain, the baseline flags, --all, --top or --function";
+        if (r.diff != null and (r.no_ignore or r.reportOnly() or r.baselineFlags() or r.explain.len > 0)) {
+            return "--diff takes paths, --exclude, --config and --format; not --no-ignore, --check, --explain, the baseline flags, --all, --top or --function";
         }
         if (r.files and r.notForFiles()) {
             return "--files takes paths, --exclude, --no-ignore, --config, --format and --top; not --check, --explain, --diff, the baseline flags, --all or --function";
@@ -1271,6 +1273,30 @@ const Parsing = struct {
     excludes: std.ArrayList([]const u8) = .empty,
     explain: std.ArrayList([]const u8) = .empty,
     functions: std.ArrayList([]const u8) = .empty,
+    /// Whether `--` has been met: what is after it is paths.
+    paths_only: bool = false,
+
+    /// Takes the argument `args[i.*]`, moving `i` past its value when that
+    /// is an argument of its own. Returns what the whole command line
+    /// comes to when this one settles it.
+    fn argument(p: *Parsing, arena: std.mem.Allocator, args: []const []const u8, i: *usize) std.mem.Allocator.Error!?Command {
+        const arg = args[i.*];
+        if (arg.len == 0) return .{ .usage_error = "a path is empty: name a file or a directory, or . for the current directory" };
+        if (p.paths_only or arg.len == 1 or arg[0] != '-') {
+            try p.paths.append(arena, arg);
+        } else if (std.mem.eql(u8, arg, "--")) {
+            p.paths_only = true;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            return .help;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            return .version;
+        } else if (std.meta.stringToEnum(Flag, arg)) |f| {
+            p.flag(f);
+        } else if (optionAt(args, i)) |given| {
+            if (try p.option(arena, given[0], given[1])) |message| return .{ .usage_error = message };
+        } else return .{ .usage_error = try arena.print("unknown option '{s}'", .{arg}) };
+        return null;
+    }
 
     fn flag(p: *Parsing, f: Flag) void {
         switch (f) {
@@ -1291,7 +1317,7 @@ const Parsing = struct {
         switch (o) {
             .@"--exclude" => try p.excludes.append(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{value})),
             .@"--top" => {
-                p.run.top = std.fmt.parseInt(usize, value, 10) catch 0;
+                p.run.top = decimal.parse(usize, value) catch 0;
                 if (p.run.top == 0) return try arena.print("--top takes how many functions to list, 1 or more, not '{s}'", .{value});
             },
             .@"--function" => try p.functions.append(arena, value),
@@ -1338,18 +1364,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) std.mem.Allocat
     if (std.mem.eql(u8, args[0], "skill")) return parseSkill(arena, args[1..]);
     var p: Parsing = .{};
     var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return .help;
-        if (std.mem.eql(u8, arg, "--version")) return .version;
-        if (std.meta.stringToEnum(Flag, arg)) |f| {
-            p.flag(f);
-        } else if (optionAt(args, &i)) |given| {
-            if (try p.option(arena, given[0], given[1])) |message| return .{ .usage_error = message };
-        } else if (arg.len > 1 and arg[0] == '-') {
-            return .{ .usage_error = try arena.print("unknown option '{s}'", .{arg}) };
-        } else try p.paths.append(arena, arg);
-    }
+    while (i < args.len) : (i += 1) if (try p.argument(arena, args, &i)) |answered| return answered;
     const run = p.done();
     if (run.conflict()) |message| return .{ .usage_error = message };
     if (try run.mistaken(arena)) |message| return .{ .usage_error = message };
@@ -3189,7 +3204,9 @@ test "parseArgs: --diff" {
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("main", (try parseArgs(arena, &.{ "--diff", "main", "src" })).run.diff.?);
     try std.testing.expectEqualStrings("--diff needs a commit: HEAD, main, a hash", (try parseArgs(arena, &.{"--diff"})).usage_error);
-    try std.testing.expectEqualStrings("--diff takes paths, --exclude, --config and --format; not --check, --explain, the baseline flags, --all, --top or --function", (try parseArgs(arena, &.{ "--diff", "HEAD", "--check" })).usage_error);
+    for ([_][]const u8{ "--check", "--no-ignore" }) |other| {
+        try std.testing.expectEqualStrings("--diff takes paths, --exclude, --config and --format; not --no-ignore, --check, --explain, the baseline flags, --all, --top or --function", (try parseArgs(arena, &.{ "--diff", "HEAD", other })).usage_error);
+    }
 }
 
 test "parseArgs: --files takes none of the report's flags, nor --explain or --diff" {
@@ -3269,6 +3286,26 @@ test "parseArgs: a function named by lines no file has is a mistake, not a name"
     }
 }
 
+test "parseArgs: what is after -- is a path, and an empty one is an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const run = (try parseArgs(arena, &.{ "--all", "--", "-x.zig", "--check", "--", "skill" })).run;
+    try std.testing.expect(run.all and !run.check);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "-x.zig", "--check", "--", "skill" }), run.paths);
+    // An option's value is its value, whatever it looks like.
+    try std.testing.expectEqualStrings("--", (try parseArgs(arena, &.{ "--function", "--", "." })).run.functions[0]);
+    for ([_][]const []const u8{ &.{""}, &.{ "src", "" }, &.{ "--", "" } }) |args| {
+        try std.testing.expectEqualStrings("a path is empty: name a file or a directory, or . for the current directory", (try parseArgs(arena, args)).usage_error);
+    }
+    for ([_][]const u8{ "0", "+2", "1_0", "-1", "two" }) |n| {
+        try std.testing.expectEqualStrings(
+            try arena.print("--top takes how many functions to list, 1 or more, not '{s}'", .{n}),
+            (try parseArgs(arena, &.{ "--top", n, "." })).usage_error,
+        );
+    }
+}
+
 test "parseArgs: help, version and usage errors" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3329,6 +3366,7 @@ test {
     _ = @import("comptime_tally.zig");
     _ = @import("config.zig");
     _ = @import("counting.zig");
+    _ = @import("decimal.zig");
     _ = @import("diff.zig");
     _ = @import("docs.zig");
     _ = @import("explain.zig");
