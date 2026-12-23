@@ -82,6 +82,14 @@ gnarl --diff origin/main --format md   # paste into a review
 gnarl --json src | jq '.functions[0]'  # feed a dashboard
 ```
 
+## Speed
+
+gnarl reads all of Zig's standard library in half a second: 0.49 s for
+0.17.1's 563 files and 14,244 functions, by the released binary of gnarl
+0.12.0 on an Apple M5 Max, the median of 21 runs on 2026-12-22, with the
+machine busy. Built `fast` rather than `safe`, as a release is, it takes
+about seven tenths of that.
+
 ## Exit status
 
 | Status | When |

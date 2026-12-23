@@ -60,6 +60,7 @@ of the function that carry it (abridged):
 
 ```console
 $ gnarl --explain tally .
+...
 cognitive 33, over the critical limit (25): the sum of these
   9:5    for   +1
   10:9   if    +2  1 for its depth
@@ -91,6 +92,8 @@ lifting out on its own, which is how the duplicate shows itself.
 
 ```console
 $ gnarl --explain tally.zig:24-34
+tally.zig:7  tally  (normal code)
+
 lines 24-34: cyclomatic +4, cognitive +14 (9 of it for depth), 8 logical lines, the deepest level 5
 moved into a function of its own, about: that function cyclomatic 5, cognitive 8, nesting 3, params 4; tally keeps cyclomatic 7, cognitive 19, lines 16
 it would take item, wanted: []const u8, out: *std.StringHashMap(u32), total: u32; and give back total (assigned in the lines, read after them)
@@ -145,6 +148,7 @@ better  11 -> 5     33 -> 8    23 -> 9  5 -> 3   4       4         tally.zig:7  
 3 functions touched in 1 file since HEAD: 0 worse, 0 mixed, 2 added, 0 the same, 1 better, 0 removed, 0 moved.
 Nothing got worse.
 None of them is over a critical limit now.
+...
 ```
 
 Cognitive 33 to 8, nesting 5 to 3, and nothing left over a limit.

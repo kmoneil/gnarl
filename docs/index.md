@@ -33,8 +33,8 @@ debt you have cannot grow.
 - **A ratchet for CI.** Freeze the debt you have; fail only what is new
   or worse.
 - **Syntax only, and fast.** The compiler's own parser, `std.zig.Ast`: no
-  build, no configuration, all of Zig's standard library in a fifth of a
-  second.
+  build, no configuration, [all of Zig's standard library in half a
+  second](usage.md#speed).
 
 ## A quick look
 
@@ -44,6 +44,7 @@ cyclomatic  cognitive  lines  nesting  params  weighted  location     function
       11!        33!!   23        5!      4         4    tally.zig:7  tally
 
 1 function in 1 file: 1 over a critical threshold (!!), 0 more over a warning one (!).
+...
 ```
 
 ```console

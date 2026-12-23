@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
     // `zig build check`: gnarl holds its own source to complexity.baseline,
     // so a function new and over a critical threshold, or above its number
     // there, fails. What it reads is what `gnarl --check .` here reads:
-    // complexity.zon leaves the golden fixtures out. A pass prints
+    // complexity.zon leaves the fixtures out. A pass prints
     // nothing; a failure, what fails and the --explain to run. `zig build
     // test` runs it too.
     const check = b.addRunArtifact(exe);
@@ -79,7 +79,7 @@ pub fn build(b: *std.Build) void {
     // `zig build fmt` writes the source as zig fmt would; `zig build test`
     // fails on a file it would change, so nothing goes in unformatted. The
     // golden fixtures are left as they are.
-    const fmt_paths: []const std.Build.LazyPath = &.{ b.path("src"), b.path("build.zig"), b.path("build.zig.zon"), b.path("complexity.zon") };
+    const fmt_paths: []const std.Build.LazyPath = &.{ b.path("src"), b.path("test/examples"), b.path("build.zig"), b.path("build.zig.zon"), b.path("complexity.zon") };
     b.step("fmt", "Format the source as zig fmt does").dependOn(&b.addFmt(.{ .paths = fmt_paths }).step);
     test_step.dependOn(&b.addFmt(.{ .paths = fmt_paths, .check = true }).step);
 
