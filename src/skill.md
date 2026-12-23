@@ -284,11 +284,11 @@ but closing brackets and the `;` or `,` after them. A nested function's
 lines are its own, and the fields and declarations of a type a function
 returns are no function's.
 
-Parameters leave out what is context rather than input: a leading self
-(a first parameter that is the container, `@This()`, or a name it gives
-`@This()`, or a `*` or `?` of one, no slice), and each `Allocator`
-or `Io`. Weighted parameters count a type parameter and an `anytype` twice: each is a
-contract the signature does not spell out.
+Parameters leave out what is context, not input: a leading self (a first
+parameter that is the container, `@This()`, a name it gives `@This()`, or
+`List(T)` in what it returns, or a `*` or `?` of one, no slice), and each
+`Allocator` or `Io`. Weighted, a type parameter and an `anytype` count
+twice: each a contract the signature does not state.
 
 | Code | params | weighted |
 | --- | ---: | ---: |
