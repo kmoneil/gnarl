@@ -761,6 +761,10 @@ test "parse: a bad line says which and why" {
     try std.testing.expectEqual(2, problem.line);
     try std.testing.expectError(error.Invalid, parse(arena, "a\tf\t1\t2\t3\t4\t5\tsix\n", &problem));
     try std.testing.expectEqualStrings("a metric that is not a number", problem.message);
+    for ([_][]const u8{ "a\tf\t1\t2\t3\t4\t5\t6\t7\n", "a\tf\t1\t2\t3\t4\t5\t6\t\n", "a\tf\t1\t2\t3\t4\t5\t6\t7\t8\t9\n" }) |text| {
+        try std.testing.expectError(error.Invalid, parse(arena, text, &problem));
+        try std.testing.expectEqualStrings("more than 8 fields", problem.message);
+    }
     // A line of the format before cognitive complexity says how to rewrite it.
     try std.testing.expectError(error.Invalid, parse(arena, "a\tf\t1\t1\t1\t1\t1\n", &problem));
     try std.testing.expectEqualStrings("7 fields, a baseline from before cognitive complexity; gnarl --update-baseline rewrites it", problem.message);

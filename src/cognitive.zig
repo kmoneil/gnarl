@@ -667,6 +667,40 @@ test "a labeled block as a statement or a branch's body costs nothing itself" {
     );
 }
 
+test "a jump past a label that is not its own ends what that one names" {
+    try expectCounts(
+        \\fn inner(xs: []const u8) void {
+        \\    a: for (xs) |x| {
+        \\        b: for (xs) |y| {
+        \\            if (x == y) continue :b;
+        \\        }
+        \\    }
+        \\}
+        \\fn outer(xs: []const u8) void {
+        \\    a: for (xs) |x| {
+        \\        b: for (xs) |y| {
+        \\            if (x == y) continue :a;
+        \\        }
+        \\    }
+        \\}
+        \\fn block(c: bool) void {
+        \\    a: {
+        \\        b: {
+        \\            if (c) break :a;
+        \\            work();
+        \\        }
+        \\    }
+        \\}
+    ,
+        // for 1, for 2, if 3; the same, and the jump past b 1; if 1, and
+        // the jump past b 1.
+        \\inner 6
+        \\outer 7
+        \\block 2
+        \\
+    );
+}
+
 test "a labeled block that is what a defer, errdefer, comptime or nosuspend statement does is no value" {
     try expectCounts(
         \\fn deferred(c: bool) void {

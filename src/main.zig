@@ -3192,6 +3192,23 @@ test "parseArgs: --diff" {
     try std.testing.expectEqualStrings("--diff takes paths, --exclude, --config and --format; not --check, --explain, the baseline flags, --all, --top or --function", (try parseArgs(arena, &.{ "--diff", "HEAD", "--check" })).usage_error);
 }
 
+test "parseArgs: --files takes none of the report's flags, nor --explain or --diff" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const []const u8{ &.{"--check"}, &.{"--all"}, &.{ "--function", "f" }, &.{"--update-baseline"}, &.{ "--check", "--baseline", "b" }, &.{ "--baseline", "b" } }) |others| {
+        const args = try std.mem.concat(arena, []const u8, &.{ &.{ "--files", "." }, others });
+        errdefer std.debug.print("{s}\n", .{others[0]});
+        try std.testing.expectEqualStrings("--files takes paths, --exclude, --no-ignore, --config, --format and --top; not --check, --explain, --diff, the baseline flags, --all or --function", (try parseArgs(arena, args)).usage_error);
+    }
+    // Each of these is said by the other flag.
+    for ([_][]const []const u8{ &.{ "--files", "--explain", "a.zig:1" }, &.{ "--files", "--diff", "HEAD" } }) |args| {
+        errdefer std.debug.print("{s}\n", .{args[1]});
+        try std.testing.expect(std.mem.startsWith(u8, (try parseArgs(arena, args)).usage_error, "--files takes paths"));
+    }
+    try std.testing.expect((try parseArgs(arena, &.{ "--files", "--top", "3", "--no-ignore", "--json", "." })).run.files);
+}
+
 test "parseArgs: gnarl skill" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
