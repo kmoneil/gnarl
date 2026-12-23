@@ -1488,7 +1488,7 @@ fn optionValue(args: []const []const u8, i: *usize, name: []const u8) ?[]const u
 
 /// What gnarl writes when run in `dir` with `argv`. Free both with
 /// `std.testing.allocator`.
-fn runGnarl(dir: Io.Dir, argv: []const []const u8) !std.process.RunResult {
+pub fn runGnarl(dir: Io.Dir, argv: []const []const u8) !std.process.RunResult {
     return runGnarlIn(dir, argv, null);
 }
 
@@ -1506,7 +1506,7 @@ fn runGnarlIn(dir: Io.Dir, argv: []const []const u8, environ: ?*const std.proces
 }
 
 /// Runs git in `dir`, which must exit 0.
-fn runGit(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const u8) !void {
+pub fn runGit(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const u8) !void {
     const argv = try std.mem.concat(arena, []const u8, &.{ &.{"git"}, args });
     const r = try std.process.run(arena, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     errdefer std.debug.print("git {s}: {s}\n", .{ args[0], r.stderr });
@@ -1514,7 +1514,7 @@ fn runGit(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const u8) !void
 }
 
 /// Commits everything in the work tree `dir`, by an author of its own.
-fn commitAll(arena: std.mem.Allocator, dir: Io.Dir) !void {
+pub fn commitAll(arena: std.mem.Allocator, dir: Io.Dir) !void {
     try runGit(arena, dir, &.{ "add", "." });
     try runGit(arena, dir, &.{ "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "start" });
 }
@@ -1742,10 +1742,10 @@ test "a directory that cannot be entered is named, once, and the rest is read" {
     }
 }
 
-/// A function named `name` of `ifs` ifs in a row, cyclomatic one more, and an errdefer, which costs
-/// cognitive 1 and cyclomatic nothing: so its cognitive keeps up with its
-/// cyclomatic, and it is no flat dispatch.
-fn branchy(arena: std.mem.Allocator, name: []const u8, ifs: usize) ![]const u8 {
+/// A function named `name` of `ifs` ifs in a row, cyclomatic one more, and
+/// an errdefer, which costs cognitive 1 and cyclomatic nothing: so its
+/// cognitive keeps up with its cyclomatic, and it is no flat dispatch.
+pub fn branchy(arena: std.mem.Allocator, name: []const u8, ifs: usize) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "fn {s}(c: bool) !void {{\n    errdefer {{}}\n", .{name});
     for (0..ifs) |_| try out.appendSlice(arena, "    if (c) {}\n");
@@ -3495,6 +3495,7 @@ test {
     _ = @import("decimal.zig");
     _ = @import("diff.zig");
     _ = @import("docs.zig");
+    _ = @import("examples.zig");
     _ = @import("explain.zig");
     _ = @import("fan.zig");
     _ = @import("flow.zig");

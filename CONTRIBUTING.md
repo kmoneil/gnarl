@@ -53,6 +53,16 @@ with the count worked out by hand in a comment beside it, and an
 `explain` whose reasons add up to the count, which a test checks on every
 golden fixture.
 
+## The examples
+
+What the README and `docs/` show gnarl printing, it prints: the command of
+each `console` block is run on a tree the test writes (`src/examples.zig`,
+from the fixtures in `test/examples/`), and what is shown is compared with
+what comes out. A line of `...` stands for lines left out. A new block needs
+its tree named there. The speed is measured, and written, in one place,
+[docs/usage.md](docs/usage.md#speed); measure it again, with the released
+binary, when it is worth saying otherwise.
+
 ## The golden tables
 
 `test/golden/` holds fixtures and, beside each, the table of every metric

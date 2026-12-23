@@ -158,9 +158,12 @@ knows too much. Each file's class is listed too, and the glob of
 ([Limits by class of code](ci.md#limits-by-class-of-code)).
 
 ```console
-$ gnarl --files --top 3 .
+$ gnarl --files .
 fan-out  fan-in  modules  class   file
-     29       0        4  normal  src/main.zig
-     17       2        1  normal  src/explain.zig
-      1      16        1  normal  src/functions.zig
+      3       0        1  normal  src/main.zig
+      0       3        0  normal  src/item.zig
+      1       1        1  normal  src/read.zig
+      1       1        1  normal  src/tally.zig
+
+4 files read: 5 imports of files, 3 of modules, which gnarl does not follow (std, build options and named modules).
 ```

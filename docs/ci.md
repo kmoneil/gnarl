@@ -79,6 +79,7 @@ On a codebase with debt already, write a baseline and commit it:
 
 ```console
 $ gnarl --update-baseline .
+...
 gnarl: complexity.baseline: note: wrote 1 function over a critical threshold
 ```
 
@@ -114,6 +115,7 @@ it raised or added is one `--check` failed, so each is named:
 
 ```console
 $ gnarl --update-baseline .
+...
 gnarl: complexity.baseline: note: wrote 3 functions over a critical threshold
 gnarl: complexity.baseline: note: against the baseline it replaced: tightened 1, raised 1 and added 1
   tally.zig:7  tally: raised to cognitive 34 (was 33)
@@ -146,6 +148,7 @@ the entry sorts, and drops it only with the entry, naming it:
 
 ```console
 $ gnarl --update-baseline .
+...
 gnarl: complexity.baseline: note: wrote 0 functions over a critical threshold
 gnarl: complexity.baseline: note: against the baseline it replaced: dropped 1; 1 comment went with the function it was above
   src/wire.zig  kind: dropped, and the comment above it:
@@ -223,6 +226,8 @@ gnarl: complexity.zon: asks for gnarl 0.10.1, which counts differently from this
 Or, where the baseline would change, each entry that would:
 
 ```console
+$ gnarl --check .
+...
   with gnarl 0.11.0, --check passes with complexity.baseline as it is, and --update-baseline changes 2 entries of it:
     src/x.zig  walk: nesting 4 -> 3
     src/y.zig  keys: dropped (within its limits now)

@@ -7,7 +7,7 @@ description: Complexity of each Zig function (cyclomatic, cognitive, logical lin
 
 gnarl reads Zig source with the compiler's own parser, with no build and
 no semantic analysis, and measures every function and test block. It is
-fast (all of Zig's standard library in a quarter of a second), so run it
+fast (all of Zig's standard library in half a second), so run it
 as often as it helps.
 
 `gnarl skill` prints this guide without three parts, each printed when
