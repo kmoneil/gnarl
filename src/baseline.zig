@@ -26,6 +26,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
+const decimal = @import("decimal.zig");
 const formats = @import("formats.zig");
 const Row = @import("report.zig").Row;
 const thresholds = @import("thresholds.zig");
@@ -155,7 +156,7 @@ fn parseLine(arena: Allocator, line: []const u8) Allocator.Error!Line {
     if (n != fields.len) return .{ .bad = "fewer than 8 fields: path, name and the six metrics, tab-separated" };
     var entry: Entry = .{ .key = try std.mem.concat(arena, u8, &.{ fields[0], "\t", fields[1] }), .values = undefined };
     for (&entry.values, fields[2..]) |*value, field| {
-        value.* = std.fmt.parseInt(u32, field, 10) catch return .{ .bad = "a metric that is not a number" };
+        value.* = decimal.parse(u32, field) catch return .{ .bad = "a metric that is not a number" };
     }
     return .{ .entry = entry };
 }
@@ -760,6 +761,8 @@ test "parse: a bad line says which and why" {
     try std.testing.expectError(error.Invalid, parse(arena, "# x\nsrc/a.zig\tf\t1\t2\n", &problem));
     try std.testing.expectEqual(2, problem.line);
     try std.testing.expectError(error.Invalid, parse(arena, "a\tf\t1\t2\t3\t4\t5\tsix\n", &problem));
+    try std.testing.expectEqualStrings("a metric that is not a number", problem.message);
+    try std.testing.expectError(error.Invalid, parse(arena, "a\tf\t+1\t1_0\t3\t4\t5\t6\n", &problem));
     try std.testing.expectEqualStrings("a metric that is not a number", problem.message);
     for ([_][]const u8{ "a\tf\t1\t2\t3\t4\t5\t6\t7\n", "a\tf\t1\t2\t3\t4\t5\t6\t\n", "a\tf\t1\t2\t3\t4\t5\t6\t7\t8\t9\n" }) |text| {
         try std.testing.expectError(error.Invalid, parse(arena, text, &problem));

@@ -6,6 +6,7 @@ const std = @import("std");
 const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 
+const decimal = @import("decimal.zig");
 const Row = @import("report.zig").Row;
 const mended = @import("utf8.zig").mended;
 
@@ -52,7 +53,7 @@ pub const Selector = union(enum) {
         if (std.mem.findNone(u8, lines, "0123456789-") != null or lineOrRange(lines) != null) return null;
         const dash = std.mem.findScalar(u8, lines, '-') orelse lines.len;
         for ([_][]const u8{ lines[0..dash], if (dash < lines.len) lines[dash + 1 ..] else "1" }) |number| {
-            const n = std.fmt.parseInt(u32, number, 10) catch |err| return switch (err) {
+            const n = decimal.parse(u32, number) catch |err| return switch (err) {
                 error.Overflow => "no file has that many lines",
                 error.InvalidCharacter => "a range of lines is written A-B, as 10-20",
             };
@@ -65,10 +66,10 @@ pub const Selector = union(enum) {
 /// `12` as line 12, `10-20` as lines 10 to 20; null for anything else.
 fn lineOrRange(text: []const u8) ?struct { u32, ?u32 } {
     const dash = std.mem.findScalar(u8, text, '-');
-    const first = std.fmt.parseInt(u32, if (dash) |d| text[0..d] else text, 10) catch return null;
+    const first = decimal.parse(u32, if (dash) |d| text[0..d] else text) catch return null;
     if (first == 0) return null;
     const d = dash orelse return .{ first, null };
-    const last = std.fmt.parseInt(u32, text[d + 1 ..], 10) catch return null;
+    const last = decimal.parse(u32, text[d + 1 ..]) catch return null;
     if (last < first) return null;
     return .{ first, last };
 }
