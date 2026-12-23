@@ -2070,6 +2070,37 @@ test "write: a function's regions, a range and each suggestion are the same in x
     }
 }
 
+/// Asserts `e` has the numbers `row` does, and that its reasons, its lines
+/// and its regions each add up to them.
+pub fn expectAgrees(row: report.Row, e: Explanation) !void {
+    try std.testing.expectEqual(row.cyclomatic, e.cyclomatic.value);
+    try std.testing.expectEqual(row.cognitive, e.cognitive.value);
+    var cost: u32 = 0;
+    for (e.cognitive.costs) |c| cost += c.adds;
+    try std.testing.expectEqual(e.cognitive.value, cost);
+    // The regions add up to the totals.
+    var regions_sum: Region = .{ .first_line = 0, .last_line = 0, .statements = 0, .cyclomatic = 1, .cognitive = 0, .lines = 0, .nesting = 0, .text = "", .level = 0 };
+    for (e.regions) |r| {
+        regions_sum.cyclomatic += r.cyclomatic;
+        regions_sum.cognitive += r.cognitive;
+        regions_sum.lines += r.lines;
+        regions_sum.nesting = @max(regions_sum.nesting, r.nesting);
+    }
+    try std.testing.expectEqual(e.cyclomatic.value, regions_sum.cyclomatic);
+    try std.testing.expectEqual(e.cognitive.value, regions_sum.cognitive);
+    try std.testing.expectEqual(e.lines.value, regions_sum.lines);
+    try std.testing.expectEqual(e.nesting.value, regions_sum.nesting);
+    try std.testing.expectEqual(row.lines, e.lines.value);
+    try std.testing.expectEqual(row.nesting, e.nesting.value);
+    try std.testing.expectEqual(row.params, e.params.value);
+    try std.testing.expectEqual(row.params_weighted, e.params.weighted);
+    var sum: u32 = 1;
+    for (e.cyclomatic.branches) |b| sum += b.adds;
+    try std.testing.expectEqual(e.cyclomatic.value, sum);
+    try std.testing.expectEqual(e.nesting.value, e.nesting.chain.len);
+    try std.testing.expectEqual(e.lines.span, e.lines.value + e.lines.blank + e.lines.comment + e.lines.closer + e.lines.nested + e.lines.returned);
+}
+
 test "every golden fixture function: the explanation agrees with its golden row" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2092,32 +2123,7 @@ test "every golden fixture function: the explanation agrees with its golden row"
         const index = try LineIndex.init(arena, tree.source);
         for (try functions.list(arena, &tree), rows.items) |function, row| {
             const e = try build(arena, arena, &tree, index, entry.name, function, try comptime_known.of(arena, &tree, function), null, .normal, .defaults);
-            try std.testing.expectEqual(row.cyclomatic, e.cyclomatic.value);
-            try std.testing.expectEqual(row.cognitive, e.cognitive.value);
-            var cost: u32 = 0;
-            for (e.cognitive.costs) |c| cost += c.adds;
-            try std.testing.expectEqual(e.cognitive.value, cost);
-            // The regions add up to the totals.
-            var regions_sum: Region = .{ .first_line = 0, .last_line = 0, .statements = 0, .cyclomatic = 1, .cognitive = 0, .lines = 0, .nesting = 0, .text = "", .level = 0 };
-            for (e.regions) |r| {
-                regions_sum.cyclomatic += r.cyclomatic;
-                regions_sum.cognitive += r.cognitive;
-                regions_sum.lines += r.lines;
-                regions_sum.nesting = @max(regions_sum.nesting, r.nesting);
-            }
-            try std.testing.expectEqual(e.cyclomatic.value, regions_sum.cyclomatic);
-            try std.testing.expectEqual(e.cognitive.value, regions_sum.cognitive);
-            try std.testing.expectEqual(e.lines.value, regions_sum.lines);
-            try std.testing.expectEqual(e.nesting.value, regions_sum.nesting);
-            try std.testing.expectEqual(row.lines, e.lines.value);
-            try std.testing.expectEqual(row.nesting, e.nesting.value);
-            try std.testing.expectEqual(row.params, e.params.value);
-            try std.testing.expectEqual(row.params_weighted, e.params.weighted);
-            var sum: u32 = 1;
-            for (e.cyclomatic.branches) |b| sum += b.adds;
-            try std.testing.expectEqual(e.cyclomatic.value, sum);
-            try std.testing.expectEqual(e.nesting.value, e.nesting.chain.len);
-            try std.testing.expectEqual(e.lines.span, e.lines.value + e.lines.blank + e.lines.comment + e.lines.closer + e.lines.nested + e.lines.returned);
+            try expectAgrees(row, e);
             checked += 1;
         }
     }
