@@ -91,6 +91,21 @@ const Collecting = struct {
         try c.said.add(.{ .level = .warning, .path = c.root, .text = try c.arena.print("git may not have listed every file here: {s}", .{complaint}) });
     }
 
+    /// What `entry` is, asked of it: some file systems (network and FUSE
+    /// mounts among them) give no kind with a directory's names. Null when
+    /// it is gone, or cannot be told, which is said.
+    fn kindOf(c: Collecting, entry: Io.Dir.Walker.Entry) !?Io.File.Kind {
+        const stat = entry.dir.statFile(c.io, entry.basename, .{ .follow_symlinks = false }) catch |err| {
+            switch (err) {
+                error.Canceled => |e| return e,
+                error.FileNotFound => {},
+                else => try c.said.fail(try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, entry.path }), "{s}", .{messages.reason(err)}),
+            }
+            return null;
+        };
+        return stat.kind;
+    }
+
     /// Whether a file is at `path`, which git lists. Why it cannot be told
     /// is said, once for each directory that keeps it from being: `shut`
     /// holds those said.
@@ -108,7 +123,7 @@ const Collecting = struct {
             }
             return false;
         };
-        return stat.kind == .file;
+        return stat.kind == .file or stat.kind == .unknown;
     }
 
     /// The directory that keeps `path`, under the one named, from being
@@ -147,17 +162,22 @@ const Collecting = struct {
         }
     }
 
-    /// Lists `entry`, or walks into it.
-    fn found(c: Collecting, walker: *Io.Dir.SelectiveWalker, entry: Io.Dir.Walker.Entry) !void {
+    /// Lists `named`, or walks into it.
+    fn found(c: Collecting, walker: *Io.Dir.SelectiveWalker, named: Io.Dir.Walker.Entry) !void {
+        // Hidden, or build output, whatever it is.
+        if (skipDir(named.basename)) return;
+        var entry = named;
+        if (entry.kind == .unknown) entry.kind = try c.kindOf(entry) orelse return;
         const wanted = switch (entry.kind) {
-            .directory => !skipDir(entry.basename),
-            .file => entry.basename[0] != '.' and std.mem.endsWith(u8, entry.basename, ".zig"),
+            .directory => true,
+            // Of no kind even when asked: reading it says what it is not.
+            .file, .unknown => std.mem.endsWith(u8, entry.basename, ".zig"),
             else => false,
         };
         if (!wanted) return;
         const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
         if (c.excludes.under(c.root, path)) return;
-        if (entry.kind == .file) return c.files.append(c.arena, path);
+        if (entry.kind != .directory) return c.files.append(c.arena, path);
         walker.enter(c.io, entry) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => try c.said.fail(path, "{s}", .{messages.reason(err)}),
@@ -446,6 +466,40 @@ test "collect: a link found under a directory is not followed, in a work tree or
     }
 }
 
+test "an entry the file system gives no kind for is asked what it is" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "proj/a.zig", "proj/notes.txt", "proj/.hidden.zig", "proj/sub/deep/b.zig", "proj/zig-out/c.zig", "proj/.git/d.zig", "proj/out/e.zig" }) |path| {
+        try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(path).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    }
+    // Windows lets few accounts make one.
+    tmp.dir.symLink(io, "a.zig", "proj/link.zig", .{}) catch {};
+
+    var files: std.ArrayList([]const u8) = .empty;
+    var said: messages.Messages = .{ .arena = arena, .echo = false };
+    const out = try std.Io.Dir.path.resolveAlloc(arena, &.{"proj/out"});
+    const c: Collecting = .{ .arena = arena, .io = io, .base = tmp.dir, .arg = "proj", .root = "proj", .excludes = .{ .paths = &.{out} }, .files = &files, .said = &said };
+    var dir = try tmp.dir.openDir(io, "proj", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walkSelectively(arena);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        var blank = entry;
+        blank.kind = .unknown;
+        // Gone between its name and its kind.
+        if (std.mem.eql(u8, entry.basename, "notes.txt")) try entry.dir.deleteFile(io, "notes.txt");
+        try c.found(&walker, blank);
+    }
+    sortUnique(&files);
+    try expectPaths(arena, &.{ "proj/a.zig", "proj/sub/deep/b.zig" }, files.items);
+    try std.testing.expectEqual(0, said.items.items.len);
+}
+
 test "collect: .zig files under a directory, skipping build output and hidden files and dirs" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -506,6 +560,7 @@ test "collect: one file reached several ways is listed once" {
 
 /// `expected` is written with `/`; each is compared in the native form.
 fn expectPaths(arena: Allocator, expected: []const []const u8, actual: []const []const u8) !void {
+    errdefer for (actual) |path| std.debug.print("got {s}\n", .{path});
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |want, got| {
         try std.testing.expectEqualStrings(try std.Io.Dir.path.resolveAlloc(arena, &.{want}), got);
