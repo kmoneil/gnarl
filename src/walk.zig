@@ -91,11 +91,11 @@ const Collecting = struct {
                 error.FileNotFound, error.NotDir => continue,
                 error.AccessDenied, error.PermissionDenied => {
                     const dir = try c.shutDir(path);
-                    if (!(try shut.getOrPut(c.arena, dir)).found_existing) try c.said.fail(dir, "{t}", .{err});
+                    if (!(try shut.getOrPut(c.arena, dir)).found_existing) try c.said.fail(dir, "{s}", .{messages.reason(err)});
                     continue;
                 },
                 else => {
-                    try c.said.fail(path, "{t}", .{err});
+                    try c.said.fail(path, "{s}", .{messages.reason(err)});
                     continue;
                 },
             };
@@ -133,7 +133,7 @@ const Collecting = struct {
                 error.OutOfMemory, error.Canceled => |e| return e,
                 // The walker goes on with the directory's siblings.
                 else => {
-                    try c.said.fail(c.root, "a directory in it could not be listed to its end: {t}", .{err});
+                    try c.said.fail(c.root, "a directory in it could not be listed to its end: {s}", .{messages.reason(err)});
                     continue;
                 },
             } orelse return;
@@ -154,7 +154,7 @@ const Collecting = struct {
         if (entry.kind == .file) return c.files.append(c.arena, path);
         walker.enter(c.io, entry) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
-            else => try c.said.fail(path, "{t}", .{err}),
+            else => try c.said.fail(path, "{s}", .{messages.reason(err)}),
         };
     }
 };
@@ -301,7 +301,8 @@ const Question = struct {
             .cwd = if (q.base.handle == Io.Dir.cwd().handle) .inherit else .{ .dir = q.base },
         }) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
-            else => return .{ .failed = try q.arena.print("git did not run: {t}", .{err}) },
+            error.FileNotFound => return .{ .failed = "git did not run: it is not on the PATH" },
+            else => return .{ .failed = try q.arena.print("git did not run: {s}", .{messages.reason(err)}) },
         };
         return switch (r.term) {
             .exited => |code| .{ .exited = .{ .code = code, .stdout = r.stdout, .stderr = r.stderr } },
@@ -338,7 +339,7 @@ fn firstLine(text: []const u8) []const u8 {
 
 test "firstLine: what git says went wrong, not what to do about it" {
     try std.testing.expectEqualStrings("fatal: it is so", firstLine("fatal: it is so\r\nTo change that:\r\n\r\n\tgit config\r\n"));
-    try std.testing.expectEqualStrings("git did not run: FileNotFound", firstLine("git did not run: FileNotFound"));
+    try std.testing.expectEqualStrings("git did not run: permission denied", firstLine("git did not run: permission denied"));
     try std.testing.expectEqualStrings("", firstLine("\n"));
 }
 

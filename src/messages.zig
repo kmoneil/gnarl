@@ -56,6 +56,24 @@ pub const Messages = struct {
     }
 };
 
+/// What stopped the reading or the writing of a file, in words; the
+/// error's own name for one seldom met.
+pub fn reason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.FileNotFound => "no such file or directory",
+        error.AccessDenied, error.PermissionDenied => "permission denied",
+        error.IsDir => "it is a directory, not a file",
+        error.NotDir => "what is above it in its path is a file, not a directory",
+        error.SymLinkLoop => "its symbolic links lead back to it",
+        error.NameTooLong => "its name is too long",
+        error.NoSpaceLeft => "the disk is full",
+        error.ReadOnlyFileSystem => "the file system is read-only",
+        error.NotOpenForWriting => "it is not open for writing",
+        error.OutOfMemory => "out of memory",
+        else => @errorName(err),
+    };
+}
+
 /// `message` as stderr shows it: `gnarl: path:line:column: text`, as much
 /// of the place as it has, then each further line indented.
 fn print(message: Message) void {
@@ -140,12 +158,12 @@ test "format: as much of the place as there is, then the further lines" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try format(&out.writer, .{ .level = .@"error", .path = "a.zig", .line = 3, .column = 7, .text = "expected ';'" });
-    try format(&out.writer, .{ .level = .@"error", .path = "nope", .text = "FileNotFound" });
+    try format(&out.writer, .{ .level = .@"error", .path = "nope", .text = reason(error.FileNotFound) });
     try format(&out.writer, .{ .level = .warning, .path = "complexity.zon", .text = "counts otherwise" });
     try format(&out.writer, .{ .level = .note, .text = "plain", .more = &.{ "a.zig:1  f", "b.zig:2  S.f" } });
     try std.testing.expectEqualStrings(
         \\gnarl: a.zig:3:7: expected ';'
-        \\gnarl: nope: FileNotFound
+        \\gnarl: nope: no such file or directory
         \\gnarl: complexity.zon: warning: counts otherwise
         \\gnarl: note: plain
         \\  a.zig:1  f

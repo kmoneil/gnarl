@@ -159,6 +159,14 @@ const usage = synopsis ++
 
 /// `Ast` offsets are 32-bit.
 const max_source_bytes = std.math.maxInt(u32);
+const max_config_bytes = 1 << 20;
+const max_baseline_bytes = 1 << 28;
+
+/// Says why the file at `path`, read up to `most` bytes, was not.
+fn sayUnread(said: *messages.Messages, path: []const u8, err: anyerror, most: usize) std.mem.Allocator.Error!void {
+    if (err != error.StreamTooLong) return said.fail(path, "{s}", .{messages.reason(err)});
+    try said.fail(path, "not read: it is over {d} MiB, the most gnarl reads of such a file", .{most >> 20});
+}
 
 /// An error that ends the run is 2, as every run that could not do its job
 /// is: returned from here it would be 1, which says that --check found
@@ -169,7 +177,7 @@ pub fn main(init: std.process.Init) u8 {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
     return command(init, &stdout_writer) catch |err| {
-        std.debug.print("gnarl: {t}\n", .{err});
+        std.debug.print("gnarl: {s}\n", .{messages.reason(err)});
         return 2;
     };
 }
@@ -359,7 +367,7 @@ const Context = struct {
         const source = c.cwd.readFileAllocOptions(c.io, path, scratch, .limited(max_source_bytes), .of(u8), 0) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => {
-                try c.said.fail(path, "{t}", .{err});
+                try sayUnread(c.said, path, err, max_source_bytes);
                 return null;
             },
         };
@@ -401,7 +409,7 @@ fn collectPath(c: Context, arg: []const u8, files: *std.ArrayList([]const u8)) !
     const errors = c.said.errors();
     walk.collect(c.arena, c.io, c.cwd, arg, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, files, c.said, .{ .git = !c.run.no_ignore }) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => return c.said.fail(arg, "{t}", .{err}),
+        else => return c.said.fail(arg, "{s}", .{messages.reason(err)}),
     };
     // Listing nothing would read exactly like a directory with no
     // functions in it, unless what kept it from being listed was said.
@@ -717,11 +725,11 @@ const Held = struct {
 /// is one. `failed` when the file cannot be used: why is said in `said`.
 fn loadBaseline(arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u8, said: *messages.Messages) (std.mem.Allocator.Error || Io.Cancelable)!union(enum) { none, held: Held, failed } {
     const path = named orelse baseline.default_path;
-    const text = dir.readFileAlloc(io, path, arena, .limited(1 << 28)) catch |err| switch (err) {
+    const text = dir.readFileAlloc(io, path, arena, .limited(max_baseline_bytes)) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => {
             if (err == error.FileNotFound and named == null) return .none;
-            try said.fail(path, "{t}", .{err});
+            try sayUnread(said, path, err, max_baseline_bytes);
             return .failed;
         },
     };
@@ -748,7 +756,7 @@ fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !vo
     const next = try baseline.next(c.arena, rows, kept, if (old) |was| was.base else null);
     var text: Io.Writer.Allocating = .init(c.arena);
     baseline.render(&text.writer, next) catch return error.OutOfMemory;
-    if (!dry) replaceFile(c, path, text.written()) catch |err| return c.said.fail(path, "{t}", .{err});
+    if (!dry) replaceFile(c, path, text.written()) catch |err| return c.said.fail(path, "not written: {s}", .{messages.reason(err)});
     const n = next.written;
     const also = if (kept.len == 0) "" else try c.arena.print(", and {s} the {d} baselined in {s} outside the paths given", .{
         if (dry) "keep" else "kept", kept.len, if (kept.len == 1) "a file" else "files",
@@ -795,11 +803,11 @@ const Was = struct { base: baseline.Baseline, text: []const u8 };
 /// of files outside the paths given is lost.
 fn replaced(c: Context, path: []const u8) !?Was {
     const lost = "no baselined function of a file outside the paths given is kept";
-    const text = c.cwd.readFileAlloc(c.io, path, c.arena, .limited(1 << 28)) catch |err| switch (err) {
+    const text = c.cwd.readFileAlloc(c.io, path, c.arena, .limited(max_baseline_bytes)) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.FileNotFound => return null,
         else => {
-            try c.said.add(.{ .level = .warning, .path = path, .text = try c.arena.print("{t}, so " ++ lost, .{err}) });
+            try c.said.add(.{ .level = .warning, .path = path, .text = try c.arena.print("{s}, so " ++ lost, .{messages.reason(err)}) });
             return null;
         },
     };
@@ -992,11 +1000,11 @@ fn contains(items: []const []const u8, item: []const u8) bool {
 /// `said`.
 fn loadConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u8, said: *messages.Messages) (std.mem.Allocator.Error || Io.Cancelable)!?config.Config {
     const path = named orelse config.default_path;
-    const source = dir.readFileAllocOptions(io, path, arena, .limited(1 << 20), .of(u8), 0) catch |err| switch (err) {
+    const source = dir.readFileAllocOptions(io, path, arena, .limited(max_config_bytes), .of(u8), 0) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
         else => {
             if (err == error.FileNotFound and named == null) return .{};
-            try said.fail(path, "{t}", .{err});
+            try sayUnread(said, path, err, max_config_bytes);
             return null;
         },
     };
@@ -1150,7 +1158,7 @@ const Forecast = struct {
 fn closedEarly(err: Io.Writer.Error, stdout_writer: *const Io.File.Writer, status: u8) u8 {
     const cause = stdout_writer.err orelse err;
     if (cause == error.BrokenPipe) return status;
-    std.debug.print("gnarl: stdout: {t}\n", .{cause});
+    std.debug.print("gnarl: stdout: {s}\n", .{messages.reason(cause)});
     return 2;
 }
 
@@ -1699,7 +1707,7 @@ test "a directory that cannot be entered is named, once, and the rest is read" {
             \\
             \\2 functions in 2 files: 0 over a critical threshold (!!), 0 more over a warning one (!).
             \\
-        ++ thresholds_line, "gnarl: locked: AccessDenied\n");
+        ++ thresholds_line, "gnarl: locked: permission denied\n");
     }
 }
 
@@ -2136,13 +2144,13 @@ test "a baseline that cannot be used stops the run, and says where" {
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn a() void {}\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "complexity.baseline", .data = "# fine\na.zig\ta\t1\t1\n" });
     try expectRun(tmp.dir, &.{ "--check", "a.zig" }, 2, "", "gnarl: complexity.baseline:2: fewer than 8 fields: path, name and the six metrics, tab-separated\n");
-    try expectRun(tmp.dir, &.{ "--check", "--baseline", "nope", "a.zig" }, 2, "", "gnarl: nope: FileNotFound\n");
+    try expectRun(tmp.dir, &.{ "--check", "--baseline", "nope", "a.zig" }, 2, "", "gnarl: nope: no such file or directory\n");
     // Not written over a run that could not read every file.
     try expectRun(tmp.dir, &.{ "--update-baseline", "--baseline=b.txt", "a.zig", "missing.zig" }, 2,
         \\1 function in 1 file: 0 over a critical threshold (!!), 0 more over a warning one (!).
         \\1 within limits is not listed; --all lists every function.
         \\
-    ++ thresholds_line, "gnarl: missing.zig: FileNotFound\ngnarl: b.txt: not written: a file that could not be read would be left out of it\n");
+    ++ thresholds_line, "gnarl: missing.zig: no such file or directory\ngnarl: b.txt: not written: a file that could not be read would be left out of it\n");
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "b.txt", .{}));
 }
 
@@ -2363,7 +2371,7 @@ test "a reader that stops early ends the output quietly; stdout that cannot be w
         // A file that is open to be read alone.
         var read_only = try tmp.dir.openFile(io, "a.zig", .{});
         defer read_only.close(io);
-        try expectUnwritten(tmp.dir, argv, read_only, "gnarl: stdout: NotOpenForWriting\n", 2);
+        try expectUnwritten(tmp.dir, argv, read_only, "gnarl: stdout: it is not open for writing\n", 2);
     }
 }
 
@@ -2765,7 +2773,12 @@ test "a configuration that cannot be used is an error, and nothing is measured" 
     try tmp.dir.writeFile(io, .{ .sub_path = "typo.zon", .data = ".{ .hott = .{\"a.zig\"} }\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "limits.zon", .data = ".{ .thresholds = .{ .hot = .{ .lines = .{ .warning = 9, .critical = 9 } } } }\n" });
 
-    try expectRun(tmp.dir, &.{ "--config", "nope.zon", "." }, 2, "", "gnarl: nope.zon: FileNotFound\n");
+    try expectRun(tmp.dir, &.{ "--config", "nope.zon", "." }, 2, "", "gnarl: nope.zon: no such file or directory\n");
+    const long = try std.testing.allocator.alloc(u8, max_config_bytes + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "long.zon", .data = long });
+    try expectRun(tmp.dir, &.{ "--config", "long.zon", "." }, 2, "", "gnarl: long.zon: not read: it is over 1 MiB, the most gnarl reads of such a file\n");
     try expectRun(tmp.dir, &.{ "--config=limits.zon", "." }, 2, "", "gnarl: limits.zon: thresholds.hot.lines: the warning limit, 9, is not below the critical one, 9\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "slash.zon", .data = ".{\n    .hot = .{\"src/\"},\n}\n" });
     try expectRun(tmp.dir, &.{ "--config", "slash.zon", "." }, 2, "", "gnarl: slash.zon:2:14: .hot: no path is written as \"src/\" is, so it matches none: write \"src/**\"\n");
@@ -2960,7 +2973,7 @@ test "--json says what stderr says: a file that does not parse, a missing path" 
     defer doc.deinit();
     try std.testing.expectEqual(2, doc.value.errors.len);
     try std.testing.expectEqualStrings("nope", doc.value.errors[0].path);
-    try std.testing.expectEqualStrings("FileNotFound", doc.value.errors[0].text);
+    try std.testing.expectEqualStrings("no such file or directory", doc.value.errors[0].text);
     try std.testing.expectEqualStrings("bad.zig", doc.value.errors[1].path);
     try std.testing.expectEqual(7, doc.value.errors[1].column.?);
     try std.testing.expect(doc.value.check.asked and !doc.value.check.failed);
@@ -3108,7 +3121,7 @@ test "a path that is missing or holds no .zig file is an error" {
         \\1 function in 1 file: 0 over a critical threshold (!!), 0 more over a warning one (!).
         \\
     ++ thresholds_line,
-        \\gnarl: nope: FileNotFound
+        \\gnarl: nope: no such file or directory
         \\gnarl: empty: no .zig file to read (hidden files and directories, zig-out, zig-pkg, excluded paths and what git ignores are skipped)
         \\gnarl: gen: no .zig file to read (hidden files and directories, zig-out, zig-pkg, excluded paths and what git ignores are skipped)
         \\
