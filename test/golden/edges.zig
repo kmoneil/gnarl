@@ -79,6 +79,29 @@ const Item = struct {
     }
 };
 
+/// The container a function returns, named by the call that makes it.
+fn Box(comptime T: type, comptime n: usize) type {
+    return struct {
+        items: [n]T,
+
+        fn len(box: *const Box(T, n)) usize {
+            return box.items.len;
+        }
+
+        fn ofBytes(box: *const Box(u8, n)) usize {
+            return box.items.len;
+        }
+
+        fn total(boxes: []const Box(T, n)) usize {
+            return boxes.len * n;
+        }
+    };
+}
+
+fn boxed(box: *const Box(u8, 4)) usize {
+    return box.items.len;
+}
+
 /// A labeled block that is a statement, whatever keyword is before it.
 fn blockAlone(c: bool) void {
     blk: {
