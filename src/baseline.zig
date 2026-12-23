@@ -388,7 +388,7 @@ pub const Failure = struct {
     /// Whether `a` and `b` are of one function: failures are grouped by
     /// function, so the next of `a`'s.
     pub fn sameFunction(a: Failure, b: Failure) bool {
-        return a.line == b.line and std.mem.eql(u8, a.path, b.path);
+        return a.line == b.line and std.mem.eql(u8, a.path, b.path) and std.mem.eql(u8, a.name, b.name);
     }
 };
 

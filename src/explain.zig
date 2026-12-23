@@ -362,10 +362,10 @@ pub const Search = struct {
     found: []Found,
 
     const Found = struct {
-        /// Functions at the selector's line, or whose whole name it is.
+        /// The function at or around the selector's lines, or those whose
+        /// whole name it is.
         exact: std.ArrayList(Explanation) = .empty,
-        /// Functions around the selector's line, innermost first in the
-        /// file read, or whose name ends with it.
+        /// Functions whose name ends with it.
         partial: std.ArrayList(Explanation) = .empty,
         /// Whether a selector's file has been read.
         read: bool = false,
@@ -416,10 +416,10 @@ pub const Search = struct {
             .at => |at| {
                 if (!std.mem.eql(u8, at.path, path)) continue;
                 found.read = true;
-                const hit = r.around(at) orelse continue;
-                var e = try r.explain(hit.function);
-                if (at.last) |last| e.range = try r.range(hit.function, e, at.line, last);
-                try (if (hit.exact) &found.exact else &found.partial).append(arena, e);
+                const function = r.at(at) orelse continue;
+                var e = try r.explain(function);
+                if (at.last) |last| e.range = try r.range(function, e, at.line, last);
+                try found.exact.append(arena, e);
             },
             .name => |name| for (r.listed) |function| {
                 const match = select.matchName(function.name, name);
@@ -521,22 +521,15 @@ const Reading = struct {
         return out;
     }
 
-    /// The function `at` names: the one whose line it is, or the innermost
-    /// around it (for a range, around all of it).
-    fn around(r: Reading, at: Selector.At) ?struct { function: functions.Function, exact: bool } {
-        const last_line = at.last orelse at.line;
-        var best: ?functions.Function = null;
-        var best_span: u32 = std.math.maxInt(u32);
-        for (r.listed) |function| {
-            if (at.last == null and function.line == at.line) return .{ .function = function, .exact = true };
-            const first = r.index.ofToken(r.tree, r.tree.firstToken(function.node)).line;
-            const last = r.index.ofToken(r.tree, r.tree.lastToken(function.node)).line;
-            if (first <= at.line and last_line <= last and last - first < best_span) {
-                best = function;
-                best_span = last - first;
-            }
-        }
-        return .{ .function = best orelse return null, .exact = false };
+    /// The function `named` names; null when none holds all of its lines.
+    fn at(r: Reading, named: Selector.At) ?functions.Function {
+        var nearest: select.Nearest = .{ .at = named };
+        for (r.listed, 0..) |function, i| nearest.offer(i, .{
+            .line = function.line,
+            .column = function.column,
+            .end_line = r.index.ofToken(r.tree, r.tree.lastToken(function.node)).line,
+        });
+        return r.listed[(nearest.best orelse return null).index];
     }
 
     /// What lines `first_line` to `last_line` of `function`, explained as

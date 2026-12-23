@@ -1226,6 +1226,15 @@ const Run = struct {
         return r.check or r.all or r.functions.len > 0 or r.baselineFlags() or r.explain.len > 0 or r.diff != null;
     }
 
+    /// What is wrong with the first function named by lines no file has;
+    /// null when there is none.
+    fn mistaken(r: Run, arena: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
+        for ([_][]const []const u8{ r.explain, r.functions }) |named| for (named) |text| {
+            if (select.Selector.mistake(text)) |what| return try arena.print("{s}: {s}", .{ text, what });
+        };
+        return null;
+    }
+
     /// Why the run needs a path it was not given, or null when it needs
     /// none. gnarl reads only what it is named, so every run needs one,
     /// but for --diff, which reads what git says changed, and functions
@@ -1343,6 +1352,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) std.mem.Allocat
     }
     const run = p.done();
     if (run.conflict()) |message| return .{ .usage_error = message };
+    if (try run.mistaken(arena)) |message| return .{ .usage_error = message };
     if (try run.noPath(arena)) |message| return .{ .usage_error = message };
     return .{ .run = run };
 }
@@ -2574,6 +2584,79 @@ test "--explain: by path:line or by name; a name that fits none or several is an
     );
 }
 
+test "--function and --explain find the same function for every path:line and path:A-B" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data =
+        \\fn f(c: bool) void {
+        \\    if (c) {}
+        \\
+        \\}
+        \\
+        \\fn g() void {
+        \\    f(true);
+        \\
+        \\}
+        \\fn outer() void { const S = struct { fn inner() void {} }; _ = S; }
+        \\fn a() void {
+        \\} fn b() void {
+        \\
+        \\    a();
+        \\}
+        \\fn wide() void { const S = struct { fn deep() void {
+        \\    a();
+        \\} }; _ = S; }
+        \\
+    });
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "1", "f" },
+        .{ "3", "f" },
+        .{ "2-3", "f" },
+        .{ "6-9", "g" },
+        // The one inside, of two on one line, or on the same lines.
+        .{ "10", "outer.S.inner" },
+        .{ "10-10", "outer.S.inner" },
+        .{ "17", "wide.S.deep" },
+        // The one that starts there, not the shorter one that ends there.
+        .{ "12", "b" },
+        .{ "11-12", "a" },
+        .{ "12-14", "b" },
+        // None holds them all.
+        .{ "5", "" },
+        .{ "2-7", "" },
+        .{ "99", "" },
+    }) |case| {
+        const lines, const name = case;
+        errdefer std.debug.print("a.zig:{s}\n", .{lines});
+        for ([_][]const u8{ "--function", "--explain" }) |option| {
+            const doc = try runDocument(arena, tmp.dir, &.{&.{ option, try std.mem.concat(arena, u8, &.{ "a.zig:", lines }) }}, if (name.len > 0) 0 else 2);
+            const found = (doc.get("functions") orelse doc.get("explanations").?).array.items;
+            try std.testing.expectEqual(@intFromBool(name.len > 0), found.len);
+            if (name.len > 0) try std.testing.expectEqualStrings(name, found[0].object.get("name").?.string);
+        }
+    }
+}
+
+test "--check: two functions on one line that fail are two" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const one = try std.mem.replaceOwned(u8, arena, try branchy(arena, "x", 30), "\n", " ");
+    const two = try std.mem.replaceOwned(u8, arena, try branchy(arena, "y", 30), "\n", " ");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = try std.mem.concat(arena, u8, &.{ one, two, "\n" }) });
+    const r = try runGnarl(tmp.dir, &.{ "--check", "a.zig" });
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    try std.testing.expectStringStartsWith(r.stderr, "gnarl: --check: 2 functions over a critical threshold; ");
+}
+
 test "a configuration that cannot be used is an error, and nothing is measured" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3156,6 +3239,15 @@ test "parseArgs: --format and --json" {
     try std.testing.expectEqualStrings("--format takes text, md, json, xml, csv or tsv, not 'yaml'", (try parseArgs(arena, &.{ "--format", "yaml", "src" })).usage_error);
     try std.testing.expectEqualStrings("--format takes text, md, json, xml, csv or tsv, not ''", (try parseArgs(arena, &.{ "src", "--format" })).usage_error);
     try std.testing.expectEqualStrings("unknown option '--formats'", (try parseArgs(arena, &.{ "--formats", "src" })).usage_error);
+}
+
+test "parseArgs: a function named by lines no file has is a mistake, not a name" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const []const u8{ &.{ "--explain", "a.zig:0" }, &.{ "--function", "a.zig:0", "." } }) |args| {
+        try std.testing.expectEqualStrings("a.zig:0: lines are counted from 1", (try parseArgs(arena, args)).usage_error);
+    }
 }
 
 test "parseArgs: help, version and usage errors" {
