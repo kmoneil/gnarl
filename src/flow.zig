@@ -105,21 +105,7 @@ const Scan = struct {
     fn declarations(s: *Scan, function: functions.Function) Allocator.Error!void {
         const tree = s.tree;
         s.nested = (try lines.holes(s.arena, tree, function.node)).functions;
-        if (function.kind == .@"fn") {
-            var buffer: [1]Node.Index = undefined;
-            const proto = tree.fullFnProto(&buffer, tree.nodeData(function.node).node_and_node[0]).?;
-            var it = proto.iterate(tree);
-            var leads = true;
-            while (it.next()) |param| {
-                defer leads = false;
-                const t = param.name_token orelse continue;
-                try s.declare(.{
-                    .token = t,
-                    .type = if (param.type_expr) |e| text(tree, e) else "anytype",
-                    .counts = if (param.type_expr) |e| params.weigh(tree, function, e, leads)[0] > 0 else true,
-                });
-            }
-        }
+        if (function.kind == .@"fn") try s.parameters(function);
         var captured: std.ArrayList(Ast.TokenIndex) = .empty;
         var stack: std.ArrayList(Node.Index) = .empty;
         try children.append(s.arena, tree, function.node, &stack);
@@ -142,6 +128,23 @@ const Scan = struct {
         // Of two with one name, what is declared last is kept.
         std.mem.sort(Ast.TokenIndex, captured.items, {}, std.sort.asc(Ast.TokenIndex));
         for (captured.items) |t| try s.declare(.{ .token = t, .type = "" });
+    }
+
+    fn parameters(s: *Scan, function: functions.Function) Allocator.Error!void {
+        const tree = s.tree;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, tree.nodeData(function.node).node_and_node[0]).?;
+        var it = proto.iterate(tree);
+        var leads = true;
+        while (it.next()) |param| {
+            defer leads = false;
+            const t = param.name_token orelse continue;
+            try s.declare(.{
+                .token = t,
+                .type = if (param.type_expr) |e| text(tree, e) else "anytype",
+                .counts = if (param.type_expr) |e| params.weigh(tree, function, e, leads)[0] > 0 else true,
+            });
+        }
     }
 
     /// Appends each name `node` captures: those of an `if` or a loop and

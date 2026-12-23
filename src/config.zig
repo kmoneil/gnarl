@@ -135,15 +135,21 @@ pub fn parse(
         const t = config.classes.getPtr(class);
         inline for (comptime std.enums.values(Metric)) |metric| {
             if (@field(overrides, @tagName(metric))) |limit| {
-                if (limit.warning) |w| if (limit.critical) |c| if (w >= c) {
-                    problem.message = try arena.print("thresholds.{s}.{s}: the warning limit, {d}, is not below the critical one, {d}", .{ @tagName(class), @tagName(metric), w, c });
-                    return error.Invalid;
-                };
+                try checkLimit(arena, class, metric, limit, problem);
                 @field(t, @tagName(metric)) = limit;
             }
         }
     }
     return config;
+}
+
+/// Sees that `limit` warns before it is critical.
+fn checkLimit(arena: Allocator, class: Class, metric: Metric, limit: Limit, problem: *Problem) error{ OutOfMemory, Invalid }!void {
+    const warning = limit.warning orelse return;
+    const critical = limit.critical orelse return;
+    if (warning < critical) return;
+    problem.message = try arena.print("thresholds.{t}.{t}: the warning limit, {d}, is not below the critical one, {d}", .{ class, metric, warning, critical });
+    return error.Invalid;
 }
 
 /// Sees that a path could be written as each of `globs` is, the list

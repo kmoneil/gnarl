@@ -160,6 +160,12 @@ pub const Trip = struct {
     limit: u32,
 };
 
+/// Whether any of `trips` is over a critical limit.
+pub fn anyCritical(trips: []const Trip) bool {
+    for (trips) |trip| if (trip.level == .critical) return true;
+    return false;
+}
+
 /// The limits passed as csv and tsv write them: `metric:level:limit` each,
 /// separated by spaces.
 pub const TripList = struct {

@@ -244,28 +244,28 @@ pub fn next(arena: Allocator, rows: []const Row, kept: []const Entry, was: ?Base
     const row_keys = try keys(arena, rows);
     var lines: std.ArrayList(Entry) = .empty;
     try lines.appendSlice(arena, kept);
-    for (rows, row_keys) |row, key| {
-        for (row.trips) |trip| if (trip.level == .critical) {
-            const held = if (was) |b| b.get(key) else null;
-            try lines.append(arena, .{ .key = key, .values = values(row), .comment = if (held) |h| h.comment else &.{} });
-            break;
-        };
-    }
+    for (rows, row_keys) |row, key| if (thresholds.anyCritical(row.trips)) {
+        const held = if (was) |b| b.get(key) else null;
+        try lines.append(arena, .{ .key = key, .values = values(row), .comment = if (held) |h| h.comment else &.{} });
+    };
     std.mem.sort(Entry, lines.items, {}, byKey);
-    var lost: std.ArrayList(Entry) = .empty;
-    if (was) |b| {
-        var there: std.StringHashMapUnmanaged(void) = .empty;
-        for (lines.items) |entry| try there.put(arena, entry.key, {});
-        for (b.entries) |entry| {
-            if (entry.comment.len > 0 and !there.contains(entry.key)) try lost.append(arena, entry);
-        }
-    }
     return .{
         .entries = lines.items,
         .loose = if (was) |b| b.loose else &.{},
         .written = lines.items.len - kept.len,
-        .lost = lost.items,
+        .lost = if (was) |b| try commentsLost(arena, b.entries, lines.items) else &.{},
     };
+}
+
+/// Those of `old` with a comment that are not in `new`.
+fn commentsLost(arena: Allocator, old: []const Entry, new: []const Entry) Allocator.Error![]const Entry {
+    var there: std.StringHashMapUnmanaged(void) = .empty;
+    for (new) |entry| try there.put(arena, entry.key, {});
+    var lost: std.ArrayList(Entry) = .empty;
+    for (old) |entry| {
+        if (entry.comment.len > 0 and !there.contains(entry.key)) try lost.append(arena, entry);
+    }
+    return lost.items;
 }
 
 /// Writes `n` as the file: the header, the comments above no entry, each
@@ -314,18 +314,21 @@ pub const Change = struct {
                 try line.appendSlice(arena, "added at");
                 for (metrics, now, 0..) |metric, value, m| try line.print(arena, "{s} {t} {d}", .{ if (m == 0) "" else ",", metric, value });
             },
-            .moved => |moved| {
-                var first = true;
-                for (metrics, moved.was, moved.now) |metric, was, now| if (was != now) {
-                    try line.print(arena, "{s}{t} {d} -> {d}", .{ if (first) "" else ", ", metric, was, now });
-                    first = false;
-                };
-            },
+            .moved => |moved| try appendMoves(arena, &line, moved.was, moved.now),
             .within => try line.appendSlice(arena, "dropped (within its limits now)"),
             .gone => try line.appendSlice(arena, "dropped (gone: renamed, moved or deleted)"),
         }
         if (c.comment) try line.appendSlice(arena, ", and the comment above it");
         return line.items;
+    }
+
+    /// Each metric whose number is not what it was, as `nesting 4 -> 3`.
+    fn appendMoves(arena: Allocator, line: *std.ArrayList(u8), all_was: [metrics.len]u32, all_now: [metrics.len]u32) Allocator.Error!void {
+        var first = true;
+        for (metrics, all_was, all_now) |metric, was, now| if (was != now) {
+            try line.print(arena, "{s}{t} {d} -> {d}", .{ if (first) "" else ", ", metric, was, now });
+            first = false;
+        };
     }
 };
 
