@@ -615,8 +615,7 @@ fn plural(n: usize) []const u8 {
 /// `--diff ref`: each function the change touched, before and after. With
 /// no path, git's whole work tree: what git lists is all that is read.
 fn runDiff(c: Context, ref: []const u8) !u8 {
-    const paths: []const []const u8 = if (c.run.paths.len > 0) c.run.paths else &.{"."};
-    const changed = try nameable(c, diff.File, try diff.changedFiles(c.arena, c.io, ref, paths, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, c.said) orelse &.{});
+    const changed = try nameable(c, diff.File, try diff.changedFiles(c.arena, c.io, ref, c.run.paths, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, c.said) orelse &.{});
     var file_arena: std.heap.ArenaAllocator = .init(c.gpa);
     defer file_arena.deinit();
     var collected: diff.Collected = .{};
@@ -2050,6 +2049,50 @@ test "--diff: the functions a change touched, before and after, worse first" {
     var dot_git = try proj.openDir(io, ".git", .{});
     defer dot_git.close(io);
     try expectRun(dot_git, &.{ "--diff", "HEAD" }, 2, "No function touched since HEAD.\n", "gnarl: --diff: the current directory is not in a git work tree\n");
+}
+
+test "--diff: from a directory below the top, the whole work tree with no path, and what is above with .." {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try walk.needGit(arena, io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/sub/deep");
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    for ([_][]const u8{ "top.zig", "sub/in.zig", "sub/deep/d.zig" }) |path| try proj.writeFile(io, .{ .sub_path = path, .data = "fn f(c: bool) void {}\n" });
+    try runGit(arena, proj, &.{ "init", "-q" });
+    // Set, git leaves out what is above by itself.
+    try runGit(arena, proj, &.{ "config", "diff.relative", "true" });
+    try commitAll(arena, proj);
+    for ([_][]const u8{ "top.zig", "sub/in.zig", "sub/deep/d.zig" }) |path| try proj.writeFile(io, .{ .sub_path = path, .data = "fn f(c: bool) void {\n    if (c) {}\n}\n" });
+    try proj.writeFile(io, .{ .sub_path = "new.zig", .data = "fn n() void {}\n" });
+    var sub = try proj.openDir(io, "sub", .{});
+    defer sub.close(io);
+
+    const all =
+        \\change  cyclomatic  cognitive  lines   nesting  params  weighted  location      function
+        \\worse   1 -> 2      0 -> 1     1 -> 2  0 -> 1   1       1         ../top.zig:1  f
+        \\worse   1 -> 2      0 -> 1     1 -> 2  0 -> 1   1       1         deep/d.zig:1  f
+        \\worse   1 -> 2      0 -> 1     1 -> 2  0 -> 1   1       1         in.zig:1      f
+        \\added   1           0          1       0        0       0         ../new.zig:1  n
+        \\
+    ;
+    for ([_][]const []const u8{ &.{ "--diff", "HEAD" }, &.{ "--diff", "HEAD", ".." } }) |argv| {
+        const r = try runGnarl(sub, argv);
+        defer std.testing.allocator.free(r.stdout);
+        defer std.testing.allocator.free(r.stderr);
+        try std.testing.expectStringStartsWith(r.stdout, try std.mem.replaceOwned(u8, arena, all, "/", std.Io.Dir.path.sep_str));
+        try std.testing.expectEqualStrings("", r.stderr);
+    }
+    const here = try runGnarl(sub, &.{ "--diff", "HEAD", "--format", "csv", "--exclude", "deep", "." });
+    defer std.testing.allocator.free(here.stdout);
+    defer std.testing.allocator.free(here.stderr);
+    try std.testing.expectEqual(2, std.mem.countScalar(u8, here.stdout, '\n'));
+    try std.testing.expect(std.mem.find(u8, here.stdout, "in.zig") != null);
 }
 
 test "--diff: with the work tree in CRLF and the commit in LF, only what was edited is touched" {
