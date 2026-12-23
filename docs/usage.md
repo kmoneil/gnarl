@@ -51,7 +51,13 @@ A `path:line` needs no path besides: gnarl reads only that file.
 | `--json` | The same as `--format json`. |
 
 Hidden files and directories, `zig-out` and `zig-pkg` are skipped unless
-named outright.
+named outright. So is a symbolic link: what it leads to is read where it
+is.
+
+A file or a directory that cannot be opened is named on stderr, the rest
+is read, and the exit status is 2. When git cannot say what it ignores, as
+when a container runs gnarl on a repository another user owns, nothing is
+left out for it, and a warning says why.
 
 ## Formats
 

@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const glob = @import("glob.zig");
+const messages = @import("messages.zig");
 
 /// Appends what `arg`, relative to `base`, names to `files`: `arg` itself if
 /// it is a file, whatever its extension, or every `.zig` file under it if it
@@ -26,8 +27,14 @@ const glob = @import("glob.zig");
 /// covers, so scratch, vendored copies and generated code a repository
 /// ignores are not read. A directory that is itself ignored is read whole,
 /// since it was named on purpose, and so is a file named outright. Outside
-/// a work tree, with no git, or with `options.git` off, every file is
-/// listed.
+/// a work tree, or with `options.git` off, every file is listed; and so it
+/// is in one when git cannot say what it ignores, which is warned of.
+///
+/// A symbolic link found under a directory is not followed, to a file or a
+/// directory: what it leads to is read where it is. One named outright is.
+///
+/// A directory that cannot be entered is said in `said`, as an error, and
+/// the rest is listed. The error returned is one with `arg` itself.
 pub fn collect(
     arena: Allocator,
     io: Io,
@@ -35,6 +42,7 @@ pub fn collect(
     arg: []const u8,
     excludes: Excludes,
     files: *std.ArrayList([]const u8),
+    said: *messages.Messages,
     options: Options,
 ) !void {
     const stat = try base.statFile(io, arg, .{});
@@ -44,9 +52,16 @@ pub fn collect(
         try files.append(arena, root);
         return;
     }
-    const c: Collecting = .{ .arena = arena, .io = io, .base = base, .arg = arg, .root = root, .excludes = excludes, .files = files };
-    if (options.git) if (try notIgnored(arena, io, base, arg)) |listed| return c.listed(listed);
-    return c.walked();
+    const c: Collecting = .{ .arena = arena, .io = io, .base = base, .arg = arg, .root = root, .excludes = excludes, .files = files, .said = said };
+    if (!options.git) return c.walked();
+    switch (try askGit(arena, io, base, arg)) {
+        .all => return c.walked(),
+        .files => |f| return c.listed(f.paths, f.complaint),
+        .unknown => |why| {
+            try c.walked();
+            try said.add(.{ .level = .warning, .path = root, .text = try arena.print("what git ignores is read here too, as git could not say what that is: {s}", .{why}) });
+        },
+    }
 }
 
 /// One directory named, being collected: what `collect` lists of it.
@@ -59,18 +74,51 @@ const Collecting = struct {
     root: []const u8,
     excludes: Excludes,
     files: *std.ArrayList([]const u8),
+    said: *messages.Messages,
 
     /// The .zig files of those git lists under the directory, relative
-    /// to it, that the walk would reach and nothing leaves out.
-    fn listed(c: Collecting, inside_paths: []const []const u8) !void {
+    /// to it, that the walk would reach and nothing leaves out. What git
+    /// complained of is passed on when it is not what is said here.
+    fn listed(c: Collecting, inside_paths: []const []const u8, complaint: []const u8) !void {
+        var shut: std.StringHashMapUnmanaged(void) = .empty;
         for (inside_paths) |inside| {
             if (!std.mem.endsWith(u8, inside, ".zig") or skipped(inside)) continue;
             const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, inside });
             if (c.excludes.under(c.root, path)) continue;
-            // A tracked file deleted from the work tree is not there.
-            const file = c.base.statFile(c.io, path, .{}) catch continue;
-            if (file.kind != .directory) try c.files.append(c.arena, path);
+            const file = c.base.statFile(c.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                // Tracked, and deleted from the work tree.
+                error.FileNotFound, error.NotDir => continue,
+                error.AccessDenied, error.PermissionDenied => {
+                    const dir = try c.shutDir(path);
+                    if (!(try shut.getOrPut(c.arena, dir)).found_existing) try c.said.fail(dir, "{t}", .{err});
+                    continue;
+                },
+                else => {
+                    try c.said.fail(path, "{t}", .{err});
+                    continue;
+                },
+            };
+            if (file.kind == .file) try c.files.append(c.arena, path);
         }
+        if (complaint.len == 0 or shut.count() > 0) return;
+        try c.said.add(.{ .level = .warning, .path = c.root, .text = try c.arena.print("git may not have listed every file here: {s}", .{complaint}) });
+    }
+
+    /// The directory that keeps `path`, under the one named, from being
+    /// looked at: the outermost whose inside cannot be.
+    fn shutDir(c: Collecting, path: []const u8) Io.Cancelable![]const u8 {
+        var shut = c.root;
+        const below = if (std.mem.eql(u8, c.root, ".")) 0 else c.root.len + 1;
+        for (path[below..], below..) |byte, i| {
+            if (!std.Io.Dir.path.isSep(byte)) continue;
+            _ = c.base.statFile(c.io, path[0..i], .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => break,
+            };
+            shut = path[0..i];
+        }
+        return shut;
     }
 
     /// The .zig files under the directory, walked, skipping what the walk
@@ -80,16 +128,33 @@ const Collecting = struct {
         defer dir.close(c.io);
         var walker = try dir.walkSelectively(c.arena);
         defer walker.deinit();
-        while (try walker.next(c.io)) |entry| switch (entry.kind) {
-            .directory => if (!skipDir(entry.basename)) {
-                const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
-                if (!c.excludes.under(c.root, path)) try walker.enter(c.io, entry);
-            },
-            .file => if (entry.basename[0] != '.' and std.mem.endsWith(u8, entry.basename, ".zig")) {
-                const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
-                if (!c.excludes.under(c.root, path)) try c.files.append(c.arena, path);
-            },
-            else => {},
+        while (true) {
+            const entry = walker.next(c.io) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                // The walker goes on with the directory's siblings.
+                else => {
+                    try c.said.fail(c.root, "a directory in it could not be listed to its end: {t}", .{err});
+                    continue;
+                },
+            } orelse return;
+            try c.found(&walker, entry);
+        }
+    }
+
+    /// Lists `entry`, or walks into it.
+    fn found(c: Collecting, walker: *Io.Dir.SelectiveWalker, entry: Io.Dir.Walker.Entry) !void {
+        const wanted = switch (entry.kind) {
+            .directory => !skipDir(entry.basename),
+            .file => entry.basename[0] != '.' and std.mem.endsWith(u8, entry.basename, ".zig"),
+            else => false,
+        };
+        if (!wanted) return;
+        const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, entry.path });
+        if (c.excludes.under(c.root, path)) return;
+        if (entry.kind == .file) return c.files.append(c.arena, path);
+        walker.enter(c.io, entry) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => try c.said.fail(path, "{t}", .{err}),
         };
     }
 };
@@ -144,40 +209,103 @@ pub fn rootOf(roots: []const []const u8, path: []const u8) ?[]const u8 {
     return best;
 }
 
-/// The files under the directory `dir` that git does not ignore, relative
-/// to it, as git lists them (with `/`). Null when git cannot say (no git,
-/// or not a work tree) and when `dir` is itself ignored.
-fn notIgnored(arena: Allocator, io: Io, base: Io.Dir, dir: []const u8) (Allocator.Error || Io.Cancelable)!?[]const []const u8 {
-    // The current directory's handle is not one a child can change to:
-    // it inherits it instead.
-    const cwd: std.process.Child.Cwd = if (base.handle == Io.Dir.cwd().handle) .inherit else .{ .dir = base };
+/// What git says of the files under a directory.
+const Answer = union(enum) {
+    /// Those it does not ignore, relative to the directory, as it lists
+    /// them (with `/`); and what it complained of while it did, "" for
+    /// nothing.
+    files: struct { paths: []const []const u8, complaint: []const u8 },
+    /// It leaves none out: the directory is in no work tree, or is itself
+    /// ignored.
+    all,
+    /// There is a repository, and it could not say: why.
+    unknown: []const u8,
+};
+
+/// Asks git which of the files under the directory `dir` it ignores.
+fn askGit(arena: Allocator, io: Io, base: Io.Dir, dir: []const u8) (Allocator.Error || Io.Cancelable)!Answer {
+    const question: Question = .{ .arena = arena, .io = io, .base = base, .dir = dir };
     // 0 when `dir` is ignored, 1 when not, 128 outside a work tree.
-    const ignored = std.process.run(arena, io, .{
-        .argv = &.{ "git", "-C", dir, "check-ignore", "-q", "." },
-        .cwd = cwd,
-    }) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| return e,
-        else => return null,
+    const ignored = switch (try question.ask(&.{ "check-ignore", "-q", "." })) {
+        .exited => |r| r,
+        .failed => |why| return question.unanswered(why),
     };
-    switch (ignored.term) {
-        .exited => |code| if (code != 1) return null,
-        else => return null,
+    switch (ignored.code) {
+        0 => return .all,
+        1 => {},
+        else => return question.unanswered(ignored.stderr),
     }
-    const listing = std.process.run(arena, io, .{
-        .argv = &.{ "git", "-C", dir, "ls-files", "--cached", "--others", "--exclude-standard", "-z" },
-        .cwd = cwd,
-    }) catch |err| switch (err) {
-        error.OutOfMemory, error.Canceled => |e| return e,
-        else => return null,
+    const listing = switch (try question.ask(&.{ "ls-files", "--cached", "--others", "--exclude-standard", "-z" })) {
+        .exited => |r| r,
+        .failed => |why| return question.unanswered(why),
     };
-    switch (listing.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-    var out: std.ArrayList([]const u8) = .empty;
+    if (listing.code != 0) return question.unanswered(listing.stderr);
+    var paths: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, listing.stdout, 0);
-    while (it.next()) |path| if (path.len > 0) try out.append(arena, path);
-    return out.items;
+    while (it.next()) |path| if (path.len > 0) try paths.append(arena, path);
+    return .{ .files = .{ .paths = paths.items, .complaint = firstLine(listing.stderr) } };
+}
+
+/// Questions for git about the directory `dir`.
+const Question = struct {
+    arena: Allocator,
+    io: Io,
+    base: Io.Dir,
+    dir: []const u8,
+
+    const Reply = union(enum) {
+        exited: struct { code: u8, stdout: []const u8, stderr: []const u8 },
+        /// It did not run, or not to its end: why.
+        failed: []const u8,
+    };
+
+    fn ask(q: Question, args: []const []const u8) (Allocator.Error || Io.Cancelable)!Reply {
+        const r = std.process.run(q.arena, q.io, .{
+            .argv = try std.mem.concat(q.arena, []const u8, &.{ &.{ "git", "-C", q.dir }, args }),
+            // The current directory's handle is not one a child can change
+            // to: it inherits it instead.
+            .cwd = if (q.base.handle == Io.Dir.cwd().handle) .inherit else .{ .dir = q.base },
+        }) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => return .{ .failed = try q.arena.print("git did not run: {t}", .{err}) },
+        };
+        return switch (r.term) {
+            .exited => |code| .{ .exited = .{ .code = code, .stdout = r.stdout, .stderr = r.stderr } },
+            else => .{ .failed = try q.arena.print("git {s} was stopped", .{args[0]}) },
+        };
+    }
+
+    /// The answer when git gave none, for the reason `why`: in no
+    /// repository there is nothing it ignores. What git prints is in the
+    /// language it is set to, so it is a `.git` in `dir` or above it that
+    /// tells the two apart.
+    fn unanswered(q: Question, why: []const u8) (Allocator.Error || Io.Cancelable)!Answer {
+        var at: []const u8 = q.base.realPathFileAlloc(q.io, q.dir, q.arena) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => return .all,
+        };
+        while (true) {
+            const marker = try std.Io.Dir.path.join(q.arena, &.{ at, ".git" });
+            if (Io.Dir.cwd().access(q.io, marker, .{})) return .{ .unknown = firstLine(why) } else |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => {},
+            }
+            at = std.Io.Dir.path.dirname(at) orelse return .all;
+        }
+    }
+};
+
+/// The first line of what git printed, which says what went wrong; the
+/// rest is what to do about it.
+fn firstLine(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \r\n");
+    return std.mem.trimEnd(u8, trimmed[0 .. std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len], "\r");
+}
+
+test "firstLine: what git says went wrong, not what to do about it" {
+    try std.testing.expectEqualStrings("fatal: it is so", firstLine("fatal: it is so\r\nTo change that:\r\n\r\n\tgit config\r\n"));
+    try std.testing.expectEqualStrings("git did not run: FileNotFound", firstLine("git did not run: FileNotFound"));
+    try std.testing.expectEqualStrings("", firstLine("\n"));
 }
 
 /// Whether a path git lists, with `/`, is one the walk would not reach: a
@@ -233,6 +361,50 @@ pub fn needGit(arena: Allocator, io: Io) !void {
     if (git.term != .exited or git.term.exited != 0) return missing;
 }
 
+/// `collect`, for a test where nothing should be said.
+fn quietly(arena: Allocator, io: Io, base: Io.Dir, arg: []const u8, excludes: Excludes, files: *std.ArrayList([]const u8), options: Options) !void {
+    var said: messages.Messages = .{ .arena = arena, .echo = false };
+    try collect(arena, io, base, arg, excludes, files, &said, options);
+    for (said.items.items) |m| std.debug.print("said: {s}: {s}\n", .{ m.path, m.text });
+    try std.testing.expectEqual(0, said.items.items.len);
+}
+
+test "collect: a link found under a directory is not followed, in a work tree or out of one; one named is" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try needGit(arena, io);
+
+    try tmp.dir.createDirPath(io, "proj/sub");
+    try tmp.dir.createDirPath(io, "other");
+    for ([_][]const u8{ "proj/a.zig", "proj/sub/b.zig", "other/c.zig" }) |sub_path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "" });
+    }
+    // Windows lets few accounts make one.
+    tmp.dir.symLink(io, "sub/b.zig", "proj/link.zig", .{}) catch return error.SkipZigTest;
+    try tmp.dir.symLink(io, "../other", "proj/linked", .{ .is_directory = true });
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    const init = try std.process.run(arena, io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .dir = proj } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, init.term);
+
+    for ([_]Options{ .{}, .{ .git = false } }) |options| {
+        var files: std.ArrayList([]const u8) = .empty;
+        try quietly(arena, io, tmp.dir, "proj", .{}, &files, options);
+        sortUnique(&files);
+        try expectPaths(arena, &.{ "proj/a.zig", "proj/sub/b.zig" }, files.items);
+
+        files.clearRetainingCapacity();
+        try quietly(arena, io, tmp.dir, "proj/link.zig", .{}, &files, options);
+        try quietly(arena, io, tmp.dir, "proj/linked", .{}, &files, options);
+        sortUnique(&files);
+        try expectPaths(arena, &.{ "proj/link.zig", "proj/linked/c.zig" }, files.items);
+    }
+}
+
 test "collect: .zig files under a directory, skipping build output and hidden files and dirs" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -258,10 +430,10 @@ test "collect: .zig files under a directory, skipping build output and hidden fi
     }
 
     var files: std.ArrayList([]const u8) = .empty;
-    try collect(arena, io, tmp.dir, "proj", .{}, &files, .{ .git = false });
-    try collect(arena, io, tmp.dir, "proj/notes.txt", .{}, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj", .{}, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj/notes.txt", .{}, &files, .{ .git = false });
     // Named outright, a hidden file is still listed.
-    try collect(arena, io, tmp.dir, "proj/sub/.#b.zig", .{}, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj/sub/.#b.zig", .{}, &files, .{ .git = false });
     sortUnique(&files);
 
     try expectPaths(arena, &.{ "proj/a.zig", "proj/notes.txt", "proj/sub/.#b.zig", "proj/sub/b.zig" }, files.items);
@@ -282,9 +454,9 @@ test "collect: one file reached several ways is listed once" {
     var files: std.ArrayList([]const u8) = .empty;
     // A leading `./`, a trailing separator, `/` where Windows uses `\`, and
     // a file both walked to and named.
-    try collect(arena, io, tmp.dir, "./proj/", .{}, &files, .{ .git = false });
-    try collect(arena, io, tmp.dir, "proj/a.zig", .{}, &files, .{ .git = false });
-    try collect(arena, io, tmp.dir, "proj", .{}, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "./proj/", .{}, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj/a.zig", .{}, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj", .{}, &files, .{ .git = false });
     sortUnique(&files);
 
     try expectPaths(arena, &.{ "proj/a.zig", "proj/sub/b.zig" }, files.items);
@@ -304,7 +476,7 @@ test "collect: a missing path is an error" {
     var files: std.ArrayList([]const u8) = .empty;
     try std.testing.expectError(
         error.FileNotFound,
-        collect(std.testing.allocator, std.testing.io, tmp.dir, "nope", .{}, &files, .{ .git = false }),
+        quietly(std.testing.allocator, std.testing.io, tmp.dir, "nope", .{}, &files, .{ .git = false }),
     );
 }
 
@@ -344,20 +516,20 @@ test "collect: in a git work tree, what git ignores is left out; named outright,
     try tmp.dir.deleteFile(io, "proj/gone.zig");
 
     var files: std.ArrayList([]const u8) = .empty;
-    try collect(arena, io, tmp.dir, "proj", .{}, &files, .{});
+    try quietly(arena, io, tmp.dir, "proj", .{}, &files, .{});
     sortUnique(&files);
     try expectPaths(arena, &.{ "proj/a.zig", "proj/kept/forced.zig", "proj/sub/c.zig" }, files.items);
 
     // Named outright, an ignored file or directory is read.
     files.clearRetainingCapacity();
-    try collect(arena, io, tmp.dir, "proj/_tmp/b.zig", .{}, &files, .{});
-    try collect(arena, io, tmp.dir, "proj/kept", .{}, &files, .{});
+    try quietly(arena, io, tmp.dir, "proj/_tmp/b.zig", .{}, &files, .{});
+    try quietly(arena, io, tmp.dir, "proj/kept", .{}, &files, .{});
     sortUnique(&files);
     try expectPaths(arena, &.{ "proj/_tmp/b.zig", "proj/kept/forced.zig" }, files.items);
 
     // With git off, every file is listed, as outside a work tree.
     files.clearRetainingCapacity();
-    try collect(arena, io, tmp.dir, "proj", .{}, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj", .{}, &files, .{ .git = false });
     sortUnique(&files);
     try expectPaths(arena, &.{ "proj/_tmp/b.zig", "proj/a.zig", "proj/kept/forced.zig", "proj/sub/c.zig" }, files.items);
 }
@@ -396,9 +568,9 @@ test "collect: an excluded directory is not walked into, an excluded file not li
         try std.Io.Dir.path.resolveAlloc(arena, &.{"proj/gen/c.zig"}),
     };
     var files: std.ArrayList([]const u8) = .empty;
-    try collect(arena, io, tmp.dir, "proj", .{ .paths = &excludes }, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj", .{ .paths = &excludes }, &files, .{ .git = false });
     // Named outright, an excluded file is still skipped.
-    try collect(arena, io, tmp.dir, "proj/_tmp/wt/a.zig", .{ .paths = &excludes }, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj/_tmp/wt/a.zig", .{ .paths = &excludes }, &files, .{ .git = false });
     sortUnique(&files);
 
     // `_tmpfile.zig` shares `_tmp`'s first letters but is not inside it.
@@ -426,14 +598,14 @@ test "collect: what a complexity.zon glob matches is left out under a directory 
     const excludes: Excludes = .{ .globs = &.{ "proj/fixtures", "**/*_gen.zig" } };
 
     var files: std.ArrayList([]const u8) = .empty;
-    try collect(arena, io, tmp.dir, "proj", excludes, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj", excludes, &files, .{ .git = false });
     sortUnique(&files);
     try expectPaths(arena, &.{ "proj/a.zig", "proj/src/b.zig" }, files.items);
 
     // Named outright, the directory and the file are read.
     files.clearRetainingCapacity();
-    try collect(arena, io, tmp.dir, "proj/fixtures", excludes, &files, .{ .git = false });
-    try collect(arena, io, tmp.dir, "proj/src/b_gen.zig", excludes, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj/fixtures", excludes, &files, .{ .git = false });
+    try quietly(arena, io, tmp.dir, "proj/src/b_gen.zig", excludes, &files, .{ .git = false });
     sortUnique(&files);
     try expectPaths(arena, &.{ "proj/fixtures/deep/g.zig", "proj/fixtures/f.zig", "proj/src/b_gen.zig" }, files.items);
 }
