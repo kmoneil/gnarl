@@ -77,7 +77,8 @@ pub fn parse(arena: Allocator, text: []const u8, problem: *Problem) error{ OutOf
     var entries: std.ArrayList(Entry) = .empty;
     var by_key: std.StringHashMapUnmanaged(usize) = .empty;
     var comments: Comments = .{};
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    // A byte order mark, as some editors save a file with.
+    var lines = std.mem.splitScalar(u8, std.mem.cutPrefix(u8, text, "\u{FEFF}") orelse text, '\n');
     var number: u32 = 0;
     while (lines.next()) |raw| {
         number += 1;
@@ -774,6 +775,10 @@ test "parse: a bad line says which and why" {
     try std.testing.expectError(error.Invalid, parse(arena, "a\tf\t1\t1\t1\t1\t1\t1\na\tf\t2\t2\t2\t2\t2\t2\n", &problem));
     try std.testing.expectEqualStrings("a function given twice", problem.message);
     try std.testing.expectEqual(0, (try parse(arena, "", &problem)).entries.len);
+    // A byte order mark is no part of its first line, whatever that is.
+    for ([_][]const u8{ "\u{FEFF}# x\na\tf\t1\t1\t1\t1\t1\t1\n", "\u{FEFF}a\tf\t1\t1\t1\t1\t1\t1\n" }) |text| {
+        try std.testing.expect((try parse(arena, text, &problem)).get("a\tf") != null);
+    }
 }
 
 test "ratchet: new over a limit, above its baseline, newly over another; within limits, anything goes" {

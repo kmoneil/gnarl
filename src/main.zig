@@ -532,7 +532,11 @@ fn runReport(c: Context) !u8 {
         check.failed = check.failed or measured.unclassed.len > 0;
     } else try warnUnclassed(c, measured.unclassed);
     const listed = try report.list(c.arena, m.rows, try listing(c, m.rows, m.picks, m.read.files, check));
-    if (c.run.update_baseline) try updateBaseline(c, m.rows, m.read);
+    if (c.run.update_baseline) {
+        if (m.unread) {
+            try c.said.fail(c.run.baseline orelse baseline.default_path, "not written: a file that could not be read would be left out of it", .{});
+        } else try updateBaseline(c, m.rows, m.read);
+    }
     const status = c.exitStatus(if (check.failed) 1 else 0);
     report.write(c.out(), c.run.format, m.rows, listed, .{
         .version = build_options.version,
@@ -554,6 +558,9 @@ const Measurement = struct {
     measured: Measured,
     /// The files read and the paths given.
     read: baseline.Read,
+    /// Whether something named, or in a directory named, could not be
+    /// read.
+    unread: bool,
     /// The functions --function names.
     picks: []const select.Selector,
 };
@@ -571,6 +578,7 @@ fn measureRows(c: Context) !Measurement {
         .rows = rows.items,
         .measured = measured,
         .read = .{ .files = files, .roots = try cleaned(c.arena, c.run.paths) },
+        .unread = c.said.errors() > 0,
         .picks = picks,
     };
 }
@@ -729,20 +737,18 @@ fn loadBaseline(arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u
 }
 
 /// Writes the baseline of `rows`, keeping what the one there holds of
-/// files outside what the run `read`, unless a file could not be read:
-/// then what it held would be left out. Says what it changed of the one
+/// files outside what the run `read`. Says what it changed of the one
 /// there. With --dry-run, writes nothing, and says what it would change,
 /// entry by entry.
 fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !void {
     const dry = c.run.dry_run;
     const path = c.run.baseline orelse baseline.default_path;
-    if (c.said.errors() > 0) return c.said.fail(path, "not written: a file that could not be read would be left out of it", .{});
     const old = try replaced(c, path);
     const kept: []const baseline.Entry = if (old) |was| try baseline.outside(c.arena, was.base, read) else &.{};
     const next = try baseline.next(c.arena, rows, kept, if (old) |was| was.base else null);
     var text: Io.Writer.Allocating = .init(c.arena);
     baseline.render(&text.writer, next) catch return error.OutOfMemory;
-    if (!dry) c.cwd.writeFile(c.io, .{ .sub_path = path, .data = text.written() }) catch |err| return c.said.fail(path, "{t}", .{err});
+    if (!dry) replaceFile(c, path, text.written()) catch |err| return c.said.fail(path, "{t}", .{err});
     const n = next.written;
     const also = if (kept.len == 0) "" else try c.arena.print(", and {s} the {d} baselined in {s} outside the paths given", .{
         if (dry) "keep" else "kept", kept.len, if (kept.len == 1) "a file" else "files",
@@ -755,6 +761,30 @@ fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !vo
         .same = std.mem.eql(u8, was.text, text.written()),
         .would = if (dry) try baseline.changes(c.arena, was.base, next, rows) else null,
     });
+}
+
+/// Writes `data` as the file at `path`, whole or not at all: beside it
+/// first, then in its place. One that is no plain file, or in a directory
+/// that takes no new one, is written where it is.
+fn replaceFile(c: Context, path: []const u8, data: []const u8) !void {
+    const there: ?Io.File.Stat = c.cwd.statFile(c.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+    const in_place: Io.Dir.WriteFileOptions = .{ .sub_path = path, .data = data };
+    if (there) |stat| if (stat.kind != .file) return c.cwd.writeFile(c.io, in_place);
+    // What a link leads to is replaced, and not the link.
+    const target = if (there == null) path else try c.cwd.realPathFileAlloc(c.io, path, c.arena);
+    var beside = c.cwd.createFileAtomic(c.io, target, .{
+        .permissions = if (there) |stat| stat.permissions else .default_file,
+        .replace = true,
+    }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return c.cwd.writeFile(c.io, in_place),
+        else => |e| return e,
+    };
+    defer beside.deinit(c.io);
+    try beside.file.writeStreamingAll(c.io, data);
+    try beside.replace(c.io);
 }
 
 /// A baseline file read: what it holds, and its bytes.
@@ -1880,6 +1910,61 @@ test "--update-baseline says what it changed of the baseline it replaced, naming
         while (std.mem.startsWith(u8, written, "#")) written = written[std.mem.findScalar(u8, written, '\n').? + 1 ..];
         try std.testing.expectEqualStrings(step.holds, written);
     }
+}
+
+test "--update-baseline writes when every file was read, whatever else went wrong" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = try branchy(arena_state.allocator(), "a", 16) });
+    const r = try runGnarl(tmp.dir, &.{ "--update-baseline", "--function", "nope", "a.zig" });
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    // The name is an error still.
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, r.term);
+    try std.testing.expectEqualStrings(
+        \\gnarl: nope: no function by that name in the files read
+        \\gnarl: complexity.baseline: note: wrote 1 function over a critical threshold
+        \\
+    , r.stderr);
+    try tmp.dir.access(io, "complexity.baseline", .{});
+}
+
+test "--update-baseline replaces the file whole, keeping its permissions and a link to it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = try branchy(arena, "a", 16) });
+    try tmp.dir.createDirPath(io, "ci");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ci/held", .data = "" });
+    try tmp.dir.setFilePermissions(io, "ci/held", .fromMode(0o640), .{});
+    try tmp.dir.symLink(io, "ci/held", "complexity.baseline", .{});
+    // Open since before, as a reader part way through it has it.
+    const reader = try tmp.dir.openFile(io, "ci/held", .{});
+    defer reader.close(io);
+    const r = try runGnarl(tmp.dir, &.{ "--update-baseline", "a.zig" });
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+
+    try std.testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, "complexity.baseline", .{ .follow_symlinks = false })).kind);
+    const now = try tmp.dir.statFile(io, "ci/held", .{});
+    try std.testing.expectEqual(0o640, now.permissions.toMode() & 0o777);
+    try std.testing.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(io, "ci/held", arena, .unlimited), "a.zig\ta\t17\t") != null);
+    // The one there was not written over, and nothing is left beside it.
+    try std.testing.expectEqual(0, (try reader.stat(io)).size);
+    var dir = try tmp.dir.openDir(io, "ci", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var files: usize = 0;
+    while (try it.next(io)) |_| files += 1;
+    try std.testing.expectEqual(1, files);
 }
 
 test "--update-baseline keeps a comment above its entry, and says which went with one dropped" {
