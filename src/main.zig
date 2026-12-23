@@ -3345,6 +3345,7 @@ test {
     _ = @import("messages.zig");
     _ = @import("nesting.zig");
     _ = @import("params.zig");
+    _ = @import("property.zig");
     _ = @import("regions.zig");
     _ = @import("report.zig");
     _ = @import("select.zig");
