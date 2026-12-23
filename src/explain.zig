@@ -227,28 +227,17 @@ fn lineText(source: []const u8, offset: usize) []const u8 {
     return std.mem.trim(u8, source[start..end], " \t\r");
 }
 
-/// Every reason for `function`'s numbers. The strings are copied into
-/// `arena`, so the explanation outlives `tree`; `scratch` is working
-/// memory.
-fn build(
-    arena: Allocator,
-    scratch: Allocator,
-    tree: *const Ast,
-    index: LineIndex,
-    path: []const u8,
-    function: functions.Function,
-    /// Its decisions made at compile time.
-    known: comptime_known.Decided,
-    /// What makes it test code, as test_code.zig says; null when it is
-    /// not.
-    reason: ?test_code.Reason,
-    /// The file's; the function is held to its own, as
-    /// `Class.forFunction` gives it.
-    file_class: Class,
-    classes: thresholds.Classes,
-) Allocator.Error!Explanation {
-    const class: Class = .forFunction(file_class, reason != null);
-    const limits = classes.get(class);
+/// Every reason for `function`'s numbers. `known` is its decisions made at
+/// compile time, `reason` what makes it test code, null when it is not.
+/// The strings are copied into `r.arena`, so the explanation outlives the
+/// tree.
+fn build(r: Reading, function: functions.Function, known: comptime_known.Decided, reason: ?test_code.Reason) Allocator.Error!Explanation {
+    const arena = r.arena;
+    const scratch = r.scratch;
+    const tree = r.tree;
+    const index = r.index;
+    const class: Class = .forFunction(r.class, reason != null);
+    const limits = r.classes.get(class);
     var raw_branches: std.ArrayList(cyclomatic.Branch) = .empty;
     const cc = try cyclomatic.explain(scratch, tree, function.node, known, &raw_branches);
     const branches = try arena.alloc(Branch, raw_branches.items.len);
@@ -289,7 +278,7 @@ fn build(
     }
 
     var e: Explanation = .{
-        .path = path,
+        .path = r.path,
         .line = function.line,
         .end_line = index.ofToken(tree, tree.lastToken(function.node)).line,
         .column = function.column,
@@ -383,34 +372,14 @@ pub const Search = struct {
     /// names. `class` is the file's; each function is held to its own, as
     /// `Class.forFunction` gives it.
     pub fn file(s: *Search, arena: Allocator, scratch: Allocator, path: []const u8, tree: *const Ast, class: Class, classes: thresholds.Classes) Allocator.Error!void {
-        const listed = try functions.list(scratch, tree);
         var known: comptime_known.File = .{ .arena = scratch, .tree = tree };
-        const r: Reading = .{
-            .arena = arena,
-            .scratch = scratch,
-            .tree = tree,
-            .index = try LineIndex.init(scratch, tree.source),
-            .path = path,
-            .class = class,
-            .classes = classes,
-            .listed = listed,
-            .known = &known,
-            .reasons = try test_code.judge(scratch, tree, listed),
-        };
+        const r: Reading = try .init(arena, path, &known, class, classes);
         for (s.selectors, s.found) |selector, *found| switch (selector) {
-            .at => |at| {
-                if (!std.mem.eql(u8, at.path, path)) continue;
+            .at => |at| if (std.mem.eql(u8, at.path, path)) {
                 found.read = true;
-                const function = r.at(at) orelse continue;
-                var e = try r.explain(function);
-                if (at.last) |last| e.range = try r.range(function, e, at.line, last);
-                try found.exact.append(arena, e);
+                if (try r.explainAt(at)) |e| try found.exact.append(arena, e);
             },
-            .name => |name| for (r.listed) |function| {
-                const match = select.matchName(function.name, name);
-                if (match == .none) continue;
-                try (if (match == .exact) &found.exact else &found.partial).append(arena, try r.explain(function));
-            },
+            .name => |name| try r.explainNamed(name, found),
         };
     }
 
@@ -422,37 +391,42 @@ pub const Search = struct {
         var all_found = true;
         for (s.selectors, s.found, s.texts) |selector, found, text| {
             const matches = if (found.exact.items.len > 0) found.exact.items else found.partial.items;
-            if (matches.len == 1) {
-                try out.append(arena, matches[0]);
-                // A whole name wins, but say which longer ones it hid.
-                if (selector == .name and found.exact.items.len == 1 and found.partial.items.len > 0) {
-                    const n = found.partial.items.len;
-                    try said.add(.{
-                        .level = .note,
-                        .path = text,
-                        .text = try arena.print("explained the function of exactly that name; {d} more end{s} with it:", .{ n, if (n == 1) "s" else "" }),
-                        .more = try places(arena, found.partial.items),
-                    });
-                }
-                continue;
+            switch (matches.len) {
+                0 => try sayNone(said, selector, found, text),
+                1 => {
+                    try out.append(arena, matches[0]);
+                    // Only a name has any that end with it.
+                    if (found.exact.items.len == 1 and found.partial.items.len > 0) try sayHidden(arena, said, found.partial.items, text);
+                },
+                else => |n| try said.add(.{
+                    .level = .@"error",
+                    .path = text,
+                    .text = try arena.print("{d} functions answer to that name; name one by path:line:", .{n}),
+                    .more = try places(arena, matches),
+                }),
             }
-            all_found = false;
-            if (matches.len == 0) {
-                switch (selector) {
-                    // A file that could not be read has been said already.
-                    .at => |at| if (found.read) try said.add(.{ .level = .@"error", .path = at.path, .line = at.line, .text = at.missing() }),
-                    .name => try said.fail(text, "no function by that name in the files read", .{}),
-                }
-                continue;
-            }
-            try said.add(.{
-                .level = .@"error",
-                .path = text,
-                .text = try arena.print("{d} functions answer to that name; name one by path:line:", .{matches.len}),
-                .more = try places(arena, matches),
-            });
+            all_found = all_found and matches.len == 1;
         }
         return .{ .explanations = out.items, .all_found = all_found };
+    }
+
+    /// Why a selector found nothing.
+    fn sayNone(said: *Messages, selector: Selector, found: Found, text: []const u8) Allocator.Error!void {
+        switch (selector) {
+            // A file that could not be read has been said already.
+            .at => |at| if (found.read) try said.add(.{ .level = .@"error", .path = at.path, .line = at.line, .text = at.missing() }),
+            .name => try said.fail(text, "no function by that name in the files read", .{}),
+        }
+    }
+
+    /// A whole name wins, but which longer ones it hid is said.
+    fn sayHidden(arena: Allocator, said: *Messages, hidden: []const Explanation, text: []const u8) Allocator.Error!void {
+        try said.add(.{
+            .level = .note,
+            .path = text,
+            .text = try arena.print("explained the function of exactly that name; {d} more end{s} with it:", .{ hidden.len, if (hidden.len == 1) "s" else "" }),
+            .more = try places(arena, hidden),
+        });
     }
 };
 
@@ -486,14 +460,51 @@ const Reading = struct {
     /// For each of `listed`, what makes it test code.
     reasons: []const ?test_code.Reason,
 
+    /// The file at `path`, whose tree and working memory are `known`'s.
+    fn init(arena: Allocator, path: []const u8, known: *comptime_known.File, class: Class, classes: thresholds.Classes) Allocator.Error!Reading {
+        const listed = try functions.list(known.arena, known.tree);
+        return .{
+            .arena = arena,
+            .scratch = known.arena,
+            .tree = known.tree,
+            .index = try LineIndex.init(known.arena, known.tree.source),
+            .path = path,
+            .class = class,
+            .classes = classes,
+            .listed = listed,
+            .known = known,
+            .reasons = try test_code.judge(known.arena, known.tree, listed),
+        };
+    }
+
     fn explain(r: Reading, function: functions.Function) Allocator.Error!Explanation {
         const reason = for (r.listed, r.reasons) |f, reason| {
             if (f.node == function.node) break reason;
         } else null;
         const known = try r.known.decided(function);
-        var e = try build(r.arena, r.scratch, r.tree, r.index, r.path, function, known, reason, r.class, r.classes);
+        var e = try build(r, function, known, reason);
         e.suggestions = try r.suggestions(function, known, e);
         return e;
+    }
+
+    /// The function `named` names, with the range of lines if it has one.
+    fn explainAt(r: Reading, named: Selector.At) Allocator.Error!?Explanation {
+        const function = r.at(named) orelse return null;
+        var e = try r.explain(function);
+        if (named.last) |last| e.range = try r.range(function, e, named.line, last);
+        return e;
+    }
+
+    /// Adds to `found` each function whose name is `name`, or ends with it.
+    fn explainNamed(r: Reading, name: []const u8, found: *Search.Found) Allocator.Error!void {
+        for (r.listed) |function| {
+            const matches = switch (select.matchName(function.name, name)) {
+                .none => continue,
+                .exact => &found.exact,
+                .tail => &found.partial,
+            };
+            try matches.append(r.arena, try r.explain(function));
+        }
     }
 
     /// For a function over a limit, the best three ranges to lift out, each
@@ -1269,22 +1280,29 @@ fn writeLinesLeftOut(w: *Writer, e: Explanation) Writer.Error!void {
 /// left out, or nesting's decisions made at compile time.
 fn writeNotCounted(w: *Writer, items: anytype, format: enum { text, md }, says: []const u8) Writer.Error!void {
     for (items, 0..) |b, i| {
-        if (adds(b)) continue;
-        const earlier = for (items[0..i]) |p| {
-            if (sameKind(p, b)) break true;
-        } else false;
-        if (earlier) continue;
+        if (adds(b) or firstOfKind(items, b) != i) continue;
         switch (format) {
             .text => try w.print("  {s} at ", .{b.construct}),
             .md => try w.print("\n{f} at ", .{Code{ .text = b.construct, .in = .prose }}),
         }
-        var first = true;
-        for (items[i..]) |q| if (sameKind(q, b)) {
-            try w.print("{s}{d}:{d}", .{ if (first) "" else ", ", q.line, q.column });
-            first = false;
-        };
+        try writePlacesOfKind(w, items[i..]);
         try w.print(" {s}: {s}{s}\n", .{ says, b.why, if (format == .md) "." else "" });
     }
+}
+
+/// Where each of `items` of the kind of the first is: `12:5, 14:9`.
+fn writePlacesOfKind(w: *Writer, items: anytype) Writer.Error!void {
+    for (items, 0..) |item, i| if (sameKind(item, items[0])) {
+        try w.print("{s}{d}:{d}", .{ if (i == 0) "" else ", ", item.line, item.column });
+    };
+}
+
+/// Where the first of `items` of the kind of `item`, which is one of them,
+/// is.
+fn firstOfKind(items: anytype, item: std.meta.Elem(@TypeOf(items))) usize {
+    return for (items, 0..) |other, i| {
+        if (sameKind(other, item)) break i;
+    } else unreachable;
 }
 
 /// Whether `item` adds to its metric; a decision nesting lists has no
@@ -1318,7 +1336,20 @@ fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     }
     try writeNotCounted(w, e.cyclomatic.branches, .md, "adds nothing");
     try writeCognitiveMarkdown(w, e);
+    try writeNestingMarkdown(w, e);
 
+    try w.print("\n**lines {d}**", .{e.lines.value});
+    try writeOver(w, e, .lines);
+    try writeLinesLeftOut(w, e);
+    try w.writeAll(".\n");
+
+    try writeParamsMarkdown(w, e);
+    try writeTallyMarkdown(w, e);
+    try writeRegionsMarkdown(w, e);
+    try writeSuggestionsMarkdown(w, e);
+}
+
+fn writeNestingMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     try w.print("\n**nesting {d}**", .{e.nesting.value});
     try writeOver(w, e, .nesting);
     if (e.nesting.chain.len == 0) {
@@ -1328,25 +1359,16 @@ fn writeMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
         for (e.nesting.chain) |l| try w.print("| {d}:{d} | {f} | {d} |\n", .{ l.line, l.column, Code{ .text = l.construct }, l.level });
     }
     try writeNotCounted(w, e.nesting.decided, .md, "opens no level");
+}
 
-    try w.print("\n**lines {d}**", .{e.lines.value});
-    try writeOver(w, e, .lines);
-    try writeLinesLeftOut(w, e);
-    try w.writeAll(".\n");
-
+fn writeParamsMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     try w.print("\n**params {d}**", .{e.params.value});
     try writeOver(w, e, .params);
     try w.print(", weighted {d}", .{e.params.weighted});
     try writeOver(w, e, .params_weighted);
-    if (e.params.each.len == 0) {
-        try w.writeAll(": none.\n");
-    } else {
-        try w.writeAll(".\n\n| name | type | weight | why |\n| --- | --- | ---: | --- |\n");
-        for (e.params.each) |p| try w.print("| {f} | {f} | {d} | {s} |\n", .{ Code{ .text = p.name }, Code{ .text = p.type }, p.weight, p.why });
-    }
-    try writeTallyMarkdown(w, e);
-    try writeRegionsMarkdown(w, e);
-    try writeSuggestionsMarkdown(w, e);
+    if (e.params.each.len == 0) return w.writeAll(": none.\n");
+    try w.writeAll(".\n\n| name | type | weight | why |\n| --- | --- | ---: | --- |\n");
+    for (e.params.each) |p| try w.print("| {f} | {f} | {d} | {s} |\n", .{ Code{ .text = p.name }, Code{ .text = p.type }, p.weight, p.why });
 }
 
 fn writeCognitiveMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
@@ -2100,10 +2122,10 @@ test "every golden fixture function: the explanation agrees with its golden row"
         defer tree.deinit(gpa);
         var rows: std.ArrayList(report.Row) = .empty;
         try measure.file(arena, arena, entry.name, &tree, .normal, &rows);
-        const index = try LineIndex.init(arena, tree.source);
-        for (try functions.list(arena, &tree), rows.items) |function, row| {
-            const e = try build(arena, arena, &tree, index, entry.name, function, try comptime_known.of(arena, &tree, function), null, .normal, .defaults);
-            try expectAgrees(row, e);
+        var known: comptime_known.File = .{ .arena = arena, .tree = &tree };
+        const r: Reading = try .init(arena, entry.name, &known, .normal, .defaults);
+        for (r.listed, rows.items) |function, row| {
+            try expectAgrees(row, try build(r, function, try known.decided(function), null));
             checked += 1;
         }
     }

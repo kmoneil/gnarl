@@ -138,18 +138,22 @@ fn collect(arena: Allocator, tree: *const Ast) Allocator.Error![]Span {
         }
     }
     std.mem.sort(Span, spans.items, {}, outerFirst);
+    try setParents(arena, spans.items);
+    return spans.items;
+}
 
-    // Spans are nested or apart, as the nodes they are made of are.
+/// Gives each span the innermost one around it. `spans` are sorted, and
+/// nested or apart, as the nodes they are made of are.
+fn setParents(arena: Allocator, spans: []Span) Allocator.Error!void {
     var open: std.ArrayList(u32) = .empty;
-    for (spans.items, 0..) |*s, i| {
+    for (spans, 0..) |*s, i| {
         while (open.last()) |top| {
-            if (spans.items[top].last >= s.first) break;
+            if (spans[top].last >= s.first) break;
             _ = open.pop();
         }
         s.parent = open.last();
         try open.append(arena, @intCast(i));
     }
-    return spans.items;
 }
 
 fn outerFirst(_: void, a: Span, b: Span) bool {

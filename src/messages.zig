@@ -121,18 +121,19 @@ pub fn writeJson(w: *Writer, items: []const Message) Writer.Error!void {
 /// message an element with its fields as attributes, and a
 /// `<more text="..."/>` for each further line.
 pub fn writeXml(w: *Writer, items: []const Message) Writer.Error!void {
-    inline for (.{ .{ "errors", "error", Level.@"error" }, .{ "warnings", "warning", Level.warning }, .{ "notes", "note", Level.note } }) |names| {
-        const any = for (items) |m| {
-            if (m.level == names[2]) break true;
-        } else false;
-        if (!any) {
-            try w.print("  <{s}/>\n", .{names[0]});
-        } else {
-            try w.print("  <{s}>\n", .{names[0]});
-            for (items) |m| if (m.level == names[2]) try writeElement(w, names[1], m);
-            try w.print("  </{s}>\n", .{names[0]});
-        }
-    }
+    for ([_]Level{ .@"error", .warning, .note }) |level| try writeElements(w, items, level);
+}
+
+/// The messages of `level`, each an element named as the level is, in one
+/// named as more than one of them.
+fn writeElements(w: *Writer, items: []const Message, level: Level) Writer.Error!void {
+    var any = false;
+    for (items) |m| if (m.level == level) {
+        if (!any) try w.print("  <{t}s>\n", .{level});
+        any = true;
+        try writeElement(w, @tagName(level), m);
+    };
+    try if (any) w.print("  </{t}s>\n", .{level}) else w.print("  <{t}s/>\n", .{level});
 }
 
 /// One message as an element named `tag`, its further lines inside.

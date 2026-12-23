@@ -89,9 +89,9 @@ fn tally(row: Row, level: thresholds.Level) u32 {
     return n;
 }
 
-/// The worst level `row` is over for `metric`, if any.
-fn levelOf(row: Row, metric: Metric) ?thresholds.Level {
-    for (row.trips) |trip| if (trip.metric == metric) return trip.level;
+/// The worst level of `trips` for `metric`, if any.
+fn levelOf(trips: []const Trip, metric: Metric) ?thresholds.Level {
+    for (trips) |trip| if (trip.metric == metric) return trip.level;
     return null;
 }
 
@@ -367,11 +367,15 @@ fn value(row: Row, column: Column) u32 {
     };
 }
 
+fn marker(row: Row, column: Column) []const u8 {
+    return markOf(row.trips, row.dispatch, column.metric);
+}
+
 /// What follows a number over a limit: `!` a warning, `!!` critical; and
 /// ` dispatch` a flat dispatch's cyclomatic, held to no limit.
-fn marker(row: Row, column: Column) []const u8 {
-    if (column.metric == .cyclomatic and row.dispatch) return " dispatch";
-    const level = levelOf(row, column.metric) orelse return "";
+pub fn markOf(trips: []const Trip, dispatch: bool, metric: Metric) []const u8 {
+    if (metric == .cyclomatic and dispatch) return " dispatch";
+    const level = levelOf(trips, metric) orelse return "";
     return switch (level) {
         .warning => "!",
         .critical => "!!",
@@ -466,19 +470,20 @@ fn writeSummary(w: *Writer, rows: []const Row, listed: Listed, files: usize, cla
     if (dispatches > 0) try w.print("{s}{d} flat dispatch{s} (cyclomatic over its limit, cognitive within its warning) {s} held to no cyclomatic limit.", .{
         gap, dispatches, if (dispatches == 1) "" else "es", isAre(dispatches),
     });
+    try writeNotListed(w, listed, gap);
+    var present: std.EnumSet(Class) = .empty;
+    for (rows) |row| present.insert(row.class);
+    try writeThresholdsOf(w, classes, present, gap);
+    try w.writeByte('\n');
+}
+
+/// What the report leaves out, and how to see it.
+fn writeNotListed(w: *Writer, listed: Listed, gap: []const u8) Writer.Error!void {
     const not = listed.not_listed;
     if (not.within_limits > 0) try w.print("{s}{d} within limits {s} not listed; --all lists every function.", .{ gap, not.within_limits, isAre(not.within_limits) });
     if (not.past_top > 0) try w.print("{s}{d} more {s} not listed: --top {d} keeps the worst {d}.", .{ gap, not.past_top, isAre(not.past_top), listed.top.?, listed.top.? });
     if (not.not_selected > 0) try w.print("{s}{d} not picked by --function {s} not listed.", .{ gap, not.not_selected, isAre(not.not_selected) });
     if (not.not_failing > 0) try w.print("{s}{d} over a limit but passing --check {s} not listed; --all lists every function.", .{ gap, not.not_failing, isAre(not.not_failing) });
-    for (std.enums.values(Class)) |class| {
-        for (rows) |row| {
-            if (row.class == class) break;
-        } else continue;
-        try w.writeAll(gap);
-        try writeThresholds(w, classes, class);
-    }
-    try w.writeByte('\n');
 }
 
 /// The limits a function is over, a `<trip>` each.
@@ -489,6 +494,15 @@ pub fn writeTripsXml(w: *Writer, trips: []const Trip) Writer.Error!void {
         try formats.attr(w, "level", @tagName(trip.level));
         try formats.attrInt(w, "limit", trip.limit);
         try w.writeAll("/>\n");
+    }
+}
+
+/// The limits of each class in `present`, each after `gap`.
+pub fn writeThresholdsOf(w: *Writer, classes: Classes, present: std.EnumSet(Class), gap: []const u8) Writer.Error!void {
+    var each = present.iterator();
+    while (each.next()) |class| {
+        try w.writeAll(gap);
+        try writeThresholds(w, classes, class);
     }
 }
 
@@ -567,10 +581,10 @@ test "rank: critical first, then warnings, then the numbers, then the place" {
     // Parser.next: cyclomatic, cognitive and lines critical, nesting a
     // warning.
     try std.testing.expectEqual(4, rows[0].trips.len);
-    try std.testing.expectEqual(.critical, levelOf(rows[0], .cognitive).?);
-    try std.testing.expectEqual(.critical, levelOf(rows[0], .lines).?);
-    try std.testing.expectEqual(.warning, levelOf(rows[0], .nesting).?);
-    try std.testing.expectEqual(.warning, levelOf(rows[1], .params).?);
+    try std.testing.expectEqual(.critical, levelOf(rows[0].trips, .cognitive).?);
+    try std.testing.expectEqual(.critical, levelOf(rows[0].trips, .lines).?);
+    try std.testing.expectEqual(.warning, levelOf(rows[0].trips, .nesting).?);
+    try std.testing.expectEqual(.warning, levelOf(rows[1].trips, .params).?);
     try std.testing.expectEqual(1, countCritical(rows));
     try std.testing.expectEqual(0, countCritical(rows[1..]));
 }
@@ -590,9 +604,9 @@ test "rank: each row against its own class's thresholds" {
     // 40. Normal: warnings for cyclomatic and cognitive. Cold: nothing.
     try std.testing.expectEqual(Class.hot, rows[0].class);
     try std.testing.expectEqual(3, rows[0].trips.len);
-    try std.testing.expectEqual(.critical, levelOf(rows[0], .cyclomatic).?);
-    try std.testing.expectEqual(.warning, levelOf(rows[1], .cyclomatic).?);
-    try std.testing.expectEqual(null, levelOf(rows[1], .lines));
+    try std.testing.expectEqual(.critical, levelOf(rows[0].trips, .cyclomatic).?);
+    try std.testing.expectEqual(.warning, levelOf(rows[1].trips, .cyclomatic).?);
+    try std.testing.expectEqual(null, levelOf(rows[1].trips, .lines));
     try std.testing.expectEqual(0, rows[2].trips.len);
 
     var out: Writer.Allocating = .init(arena);

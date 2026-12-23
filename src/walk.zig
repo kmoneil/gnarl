@@ -85,24 +85,30 @@ const Collecting = struct {
             if (!std.mem.endsWith(u8, inside, ".zig") or skipped(inside)) continue;
             const path = try std.Io.Dir.path.resolveAlloc(c.arena, &.{ c.arg, inside });
             if (c.excludes.under(c.root, path)) continue;
-            const file = c.base.statFile(c.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.Canceled => |e| return e,
-                // Tracked, and deleted from the work tree.
-                error.FileNotFound, error.NotDir => continue,
-                error.AccessDenied, error.PermissionDenied => {
-                    const dir = try c.shutDir(path);
-                    if (!(try shut.getOrPut(c.arena, dir)).found_existing) try c.said.fail(dir, "{s}", .{messages.reason(err)});
-                    continue;
-                },
-                else => {
-                    try c.said.fail(path, "{s}", .{messages.reason(err)});
-                    continue;
-                },
-            };
-            if (file.kind == .file) try c.files.append(c.arena, path);
+            if (try c.isFile(path, &shut)) try c.files.append(c.arena, path);
         }
         if (complaint.len == 0 or shut.count() > 0) return;
         try c.said.add(.{ .level = .warning, .path = c.root, .text = try c.arena.print("git may not have listed every file here: {s}", .{complaint}) });
+    }
+
+    /// Whether a file is at `path`, which git lists. Why it cannot be told
+    /// is said, once for each directory that keeps it from being: `shut`
+    /// holds those said.
+    fn isFile(c: Collecting, path: []const u8, shut: *std.StringHashMapUnmanaged(void)) !bool {
+        const stat = c.base.statFile(c.io, path, .{ .follow_symlinks = false }) catch |err| {
+            switch (err) {
+                error.Canceled => |e| return e,
+                // Tracked, and deleted from the work tree.
+                error.FileNotFound, error.NotDir => {},
+                error.AccessDenied, error.PermissionDenied => {
+                    const dir = try c.shutDir(path);
+                    if (!(try shut.getOrPut(c.arena, dir)).found_existing) try c.said.fail(dir, "{s}", .{messages.reason(err)});
+                },
+                else => try c.said.fail(path, "{s}", .{messages.reason(err)}),
+            }
+            return false;
+        };
+        return stat.kind == .file;
     }
 
     /// The directory that keeps `path`, under the one named, from being

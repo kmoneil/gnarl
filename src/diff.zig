@@ -201,13 +201,7 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
     try argv.appendSlice(arena, &.{ "git", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--" });
     try argv.appendSlice(arena, within);
     const untracked = (try git(arena, io, argv.items)).?;
-    if (untracked.ok) {
-        var new = std.mem.splitScalar(u8, untracked.stdout, 0);
-        while (new.next()) |path| if (path.len > 0) {
-            const name = try found.nameOf(path) orelse continue;
-            if (!try isLink(io, name)) try found.files.append(arena, .{ .path = name, .old = null });
-        };
-    }
+    if (untracked.ok) try found.addUntracked(io, untracked.stdout);
     try dropGlobbed(arena, &found.files, paths, excludes.globs);
     std.mem.sort(File, found.files.items, {}, byPath);
     return found.files.items;
@@ -238,6 +232,15 @@ const Found = struct {
             if (!was and !is) continue;
             const name = try f.nameOf(path) orelse continue;
             try f.files.append(f.arena, .{ .path = name, .old = if (was) blob else null, .removed = !is });
+        }
+    }
+
+    /// Adds each file `git ls-files --others -z` names, but no link.
+    fn addUntracked(f: *Found, io: Io, named: []const u8) Error!void {
+        var each = std.mem.tokenizeScalar(u8, named, 0);
+        while (each.next()) |path| {
+            const name = try f.nameOf(path) orelse continue;
+            if (!try isLink(io, name)) try f.files.append(f.arena, .{ .path = name, .old = null });
         }
     }
 
@@ -711,11 +714,7 @@ fn listedBefore(_: void, a: Touched, b: Touched) bool {
 pub fn countCritical(touched: []const Touched) usize {
     var n: usize = 0;
     for (touched) |t| {
-        if (t.change == .moved) continue;
-        for (t.trips) |trip| if (trip.level == .critical) {
-            n += 1;
-            break;
-        };
+        if (t.change != .moved and thresholds.anyCritical(t.trips)) n += 1;
     }
     return n;
 }
@@ -782,16 +781,13 @@ comptime {
 /// it. `buffer` holds two u32s, an arrow and a mark, 33 bytes at most.
 fn cell(buffer: []u8, t: Touched, metric: Metric) []const u8 {
     var w: Writer = .fixed(buffer);
-    const mark = if (metric == .cyclomatic and t.dispatch) " dispatch" else for (t.trips) |trip| {
-        if (trip.metric == metric) break if (trip.level == .critical) "!!" else "!";
-    } else "";
-    if (t.before) |b| {
-        if (t.after) |a| {
-            if (b.get(metric) != a.get(metric)) {
-                w.print("{d} -> {d}{s}", .{ b.get(metric), a.get(metric), mark }) catch unreachable;
-            } else w.print("{d}{s}", .{ a.get(metric), mark }) catch unreachable;
-        } else w.print("{d}", .{b.get(metric)}) catch unreachable;
-    } else w.print("{d}{s}", .{ t.after.?.get(metric), mark }) catch unreachable;
+    const after = t.after orelse {
+        w.print("{d}", .{t.before.?.get(metric)}) catch unreachable;
+        return w.buffered();
+    };
+    const now = after.get(metric);
+    if (t.before) |b| if (b.get(metric) != now) w.print("{d} -> ", .{b.get(metric)}) catch unreachable;
+    w.print("{d}{s}", .{ now, report.markOf(t.trips, t.dispatch, metric) }) catch unreachable;
     return w.buffered();
 }
 
@@ -865,13 +861,9 @@ fn writeTable(w: *Writer, touched: []const Touched, c: Context, kind: enum { tex
     try writeNext(w, touched, n);
     try w.writeAll(gap);
     try writeCritical(w, countCritical(touched));
-    for (std.enums.values(Class)) |class| {
-        for (touched) |t| {
-            if (t.class == class) break;
-        } else continue;
-        try w.writeAll(gap);
-        try report.writeThresholds(w, c.classes, class);
-    }
+    var present: std.EnumSet(Class) = .empty;
+    for (touched) |t| present.insert(t.class);
+    try report.writeThresholdsOf(w, c.classes, present, gap);
     try w.writeByte('\n');
 }
 

@@ -535,31 +535,27 @@ fn runReport(c: Context) !u8 {
         .failed => return stopEarly(c.arena, c.stdout_writer, c.run, c.said.items.items),
     } else null;
     const m = try measureRows(c);
-    const measured = m.measured;
-    var check = try runCheck(c, m.rows, held, m.read);
+    const check = try runCheck(c, m, held);
     // --check fails a file in no class; every other run warns of it.
-    if (c.run.check) {
-        check.unclassed = measured.unclassed;
-        check.failed = check.failed or measured.unclassed.len > 0;
-    } else try warnUnclassed(c, measured.unclassed);
+    if (!c.run.check) try warnUnclassed(c, m.measured.unclassed);
     const listed = try report.list(c.arena, m.rows, try listing(c, m.rows, m.picks, m.read.files, check));
-    if (c.run.update_baseline) {
-        if (m.unread) {
-            try c.said.fail(c.run.baseline orelse baseline.default_path, "not written: a file that could not be read would be left out of it", .{});
-        } else try updateBaseline(c, m.rows, m.read);
-    }
+    if (c.run.update_baseline) try updateBaseline(c, m);
     const status = c.exitStatus(if (check.failed) 1 else 0);
-    report.write(c.out(), c.run.format, m.rows, listed, .{
-        .version = build_options.version,
-        .files = measured.files,
-        .classes = c.settings.classes,
-        .check = check,
-        .messages = c.said.items.items,
-    }) catch |err| return closedEarly(err, c.stdout_writer, status);
-    c.out().flush() catch |err| return closedEarly(err, c.stdout_writer, status);
+    writeReport(c, m, listed, check) catch |err| return closedEarly(err, c.stdout_writer, status);
     if (check.failures.len > 0) sayFailures(check);
     if (check.unclassed.len > 0) sayUnclassed(c.configPath(), check.unclassed);
     return status;
+}
+
+fn writeReport(c: Context, m: Measurement, listed: report.Listed, check: report.Check) Io.Writer.Error!void {
+    try report.write(c.out(), c.run.format, m.rows, listed, .{
+        .version = build_options.version,
+        .files = m.measured.files,
+        .classes = c.settings.classes,
+        .check = check,
+        .messages = c.said.items.items,
+    });
+    try c.out().flush();
 }
 
 /// The functions of a report's run, measured and ranked.
@@ -612,13 +608,15 @@ fn listing(c: Context, rows: []const report.Row, picks: []const select.Selector,
     return l;
 }
 
-/// What --check finds, held to the baseline if there is one; with no
-/// --check, only how many functions are over a critical threshold.
-fn runCheck(c: Context, rows: []const report.Row, held: ?Held, read: baseline.Read) !report.Check {
-    var check: report.Check = .{ .asked = c.run.check, .critical = report.countCritical(rows) };
+/// What --check finds, held to the baseline if there is one: functions
+/// over what they may be, and files in no class. With no --check, only
+/// how many functions are over a critical threshold.
+fn runCheck(c: Context, m: Measurement, held: ?Held) !report.Check {
+    var check: report.Check = .{ .asked = c.run.check, .critical = report.countCritical(m.rows) };
     if (!c.run.check) return check;
-    const r = try baseline.ratchet(c.arena, rows, c.settings.classes, if (held) |h| h.base else null, read);
-    check.failed = r.failures.len > 0;
+    const r = try baseline.ratchet(c.arena, m.rows, c.settings.classes, if (held) |h| h.base else null, m.read);
+    check.unclassed = m.measured.unclassed;
+    check.failed = r.failures.len > 0 or check.unclassed.len > 0;
     check.failures = r.failures;
     check.improved = r.improved;
     check.unneeded = r.unneeded;
@@ -743,31 +741,38 @@ fn loadBaseline(arena: std.mem.Allocator, io: Io, dir: Io.Dir, named: ?[]const u
     return .{ .held = .{ .path = try utf8.mended(arena, path), .base = base, .text = text } };
 }
 
-/// Writes the baseline of `rows`, keeping what the one there holds of
-/// files outside what the run `read`. Says what it changed of the one
-/// there. With --dry-run, writes nothing, and says what it would change,
-/// entry by entry.
-fn updateBaseline(c: Context, rows: []const report.Row, read: baseline.Read) !void {
+/// Writes the baseline of `m`'s rows, keeping what the one there holds of
+/// files outside what the run read; nothing when it could not read all it
+/// was given. Says what it changed of the one there. With --dry-run,
+/// writes nothing, and says what it would change, entry by entry.
+fn updateBaseline(c: Context, m: Measurement) !void {
     const dry = c.run.dry_run;
     const path = c.run.baseline orelse baseline.default_path;
+    if (m.unread) return c.said.fail(path, "not written: a file that could not be read would be left out of it", .{});
     const old = try replaced(c, path);
-    const kept: []const baseline.Entry = if (old) |was| try baseline.outside(c.arena, was.base, read) else &.{};
-    const next = try baseline.next(c.arena, rows, kept, if (old) |was| was.base else null);
+    const kept: []const baseline.Entry = if (old) |was| try baseline.outside(c.arena, was.base, m.read) else &.{};
+    const next = try baseline.next(c.arena, m.rows, kept, if (old) |was| was.base else null);
     var text: Io.Writer.Allocating = .init(c.arena);
     baseline.render(&text.writer, next) catch return error.OutOfMemory;
     if (!dry) replaceFile(c, path, text.written()) catch |err| return c.said.fail(path, "not written: {s}", .{messages.reason(err)});
-    const n = next.written;
-    const also = if (kept.len == 0) "" else try c.arena.print(", and {s} the {d} baselined in {s} outside the paths given", .{
-        if (dry) "keep" else "kept", kept.len, if (kept.len == 1) "a file" else "files",
-    });
-    const wrote = if (dry) "--dry-run: nothing written; it would write" else "wrote";
-    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("{s} {d} function{s} over a critical threshold{s}", .{ wrote, n, plural(n), also }) });
+    try sayWritten(c, path, next.written, kept.len);
     const was = old orelse return;
-    try sayReplaced(c, path, try baseline.ratchet(c.arena, rows, c.settings.classes, was.base, read), .{
+    try sayReplaced(c, path, try baseline.ratchet(c.arena, m.rows, c.settings.classes, was.base, m.read), .{
         .lost = next.lost,
         .same = std.mem.eql(u8, was.text, text.written()),
-        .would = if (dry) try baseline.changes(c.arena, was.base, next, rows) else null,
+        .would = if (dry) try baseline.changes(c.arena, was.base, next, m.rows) else null,
     });
+}
+
+/// That `written` functions went into the baseline at `path`, and `kept`
+/// of the one there stayed; or with --dry-run, would.
+fn sayWritten(c: Context, path: []const u8, written: usize, kept: usize) !void {
+    const dry = c.run.dry_run;
+    const also = if (kept == 0) "" else try c.arena.print(", and {s} the {d} baselined in {s} outside the paths given", .{
+        if (dry) "keep" else "kept", kept, if (kept == 1) "a file" else "files",
+    });
+    const wrote = if (dry) "--dry-run: nothing written; it would write" else "wrote";
+    try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("{s} {d} function{s} over a critical threshold{s}", .{ wrote, written, plural(written), also }) });
 }
 
 /// Writes `data` as the file at `path`, whole or not at all: beside it
