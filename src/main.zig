@@ -165,11 +165,11 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
 
     const args = (try init.minimal.args.toSlice(arena))[1..];
+    const cwd = Io.Dir.cwd();
     const run = switch (try parseArgs(arena, args)) {
-        .run => |run| run,
+        .run => |run| try settled(arena, init.io, cwd, run),
         else => |command| return answer(arena, init.io, &stdout_writer, command),
     };
-    const cwd = Io.Dir.cwd();
     // Everything said on stderr, kept for the documents that carry it.
     var said: messages.Messages = .{ .arena = arena };
     const settings = try loadConfig(init.gpa, arena, init.io, cwd, run.config, &said) orelse
@@ -186,10 +186,64 @@ pub fn main(init: std.process.Init) !u8 {
         .stdout_writer = &stdout_writer,
     };
     if (refusal) |r| return refuseCheck(c, r);
+    try noteOutside(c);
     if (run.diff) |ref| return runDiff(c, ref);
     if (run.explain.len > 0) return runExplain(c);
     if (run.files) return runFiles(c);
     return runReport(c);
+}
+
+/// `run` with each path given that leads into the current directory as one
+/// relative to it, however it was spelled: classes, excludes, the baseline
+/// and the functions named are all matched by the path as text.
+fn settled(arena: std.mem.Allocator, io: Io, cwd: Io.Dir, run: Run) !Run {
+    var out = run;
+    inline for (.{ "paths", "excludes" }) |field| {
+        const paths = try arena.dupe([]const u8, @field(run, field));
+        for (paths) |*path| path.* = try walk.fromBase(arena, io, cwd, path.*);
+        @field(out, field) = paths;
+    }
+    inline for (.{ "explain", "functions" }) |field| {
+        const named = try arena.dupe([]const u8, @field(run, field));
+        for (named) |*text| if (select.Selector.pathIn(text.*)) |path| {
+            text.* = try std.mem.concat(arena, u8, &.{ try walk.fromBase(arena, io, cwd, path), text.*[path.len..] });
+        };
+        @field(out, field) = named;
+    }
+    return out;
+}
+
+/// Notes each path given that leads out of the current directory, when
+/// there is something written from it that would have been expected to
+/// reach there.
+fn noteOutside(c: Context) !void {
+    const what = try writtenFromHere(c) orelse return;
+    var given: std.ArrayList([]const u8) = .empty;
+    try given.appendSlice(c.arena, c.run.paths);
+    for ([_][]const []const u8{ c.run.explain, c.run.functions }) |named| {
+        for (named) |text| if (select.Selector.pathIn(text)) |path| try given.append(c.arena, path);
+    }
+    for (given.items) |path| if (try walk.outside(c.arena, path)) try c.said.add(.{
+        .level = .note,
+        .path = path,
+        .text = try c.arena.print("outside the current directory, which {s} written from: what is there is held to them only where they name it by this path", .{what}),
+    });
+}
+
+/// What the run holds files to by their paths from the current directory,
+/// with its verb; null for nothing.
+fn writtenFromHere(c: Context) !?[]const u8 {
+    const s = c.settings;
+    const globs = s.hot.len + s.cold.len + s.exclude.len > 0 or s.normal != null;
+    const baselined = c.run.baselineFlags() or (c.run.check and try exists(c, baseline.default_path));
+    if (globs and baselined) return "complexity.zon's globs and the baseline are";
+    if (globs) return "complexity.zon's globs are";
+    return if (baselined) "the baseline is" else null;
+}
+
+fn exists(c: Context, path: []const u8) !bool {
+    c.cwd.access(c.io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    return true;
 }
 
 /// A command that is not a run: the usage, the version, the skill, or why
@@ -1407,6 +1461,81 @@ test "in a git work tree, what git ignores is not read; --no-ignore reads it" {
     defer std.testing.allocator.free(all.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, all.term);
     try std.testing.expect(std.mem.startsWith(u8, all.stderr, "gnarl: _tmp" ++ std.Io.Dir.path.sep_str ++ "b.zig:1:7: "));
+}
+
+test "a path under the current directory is one path, however it is spelled" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/src");
+    try tmp.dir.createDirPath(io, "other");
+    // Over hot's limit and within normal's.
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/src/hot.zig", .data = try branchy(arena, "h", 12) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/src/skipme.zig", .data = "fn s() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/o.zig", .data = "fn o() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/complexity.zon", .data = ".{ .hot = .{\"src/hot.zig\"}, .exclude = .{\"src/skipme.zig\"}, .thresholds = .{ .hot = .{ .cyclomatic = .{ .warning = 5, .critical = 9 } } } }\n" });
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    const whole = try proj.realPathFileAlloc(io, ".", arena);
+    const src = try std.Io.Dir.path.join(arena, &.{ whole, "src" });
+    const hot = try std.Io.Dir.path.join(arena, &.{ whole, "src", "hot.zig" });
+
+    // Whatever each run prints for `src` it prints for the other spellings.
+    for ([_][]const []const u8{ &.{"--files"}, &.{"--all"}, &.{"--check"}, &.{ "--format", "json", "--all" } }) |options| {
+        const plain = try runGnarl(proj, try std.mem.concat(arena, []const u8, &.{ options, &.{"src"} }));
+        defer std.testing.allocator.free(plain.stdout);
+        defer std.testing.allocator.free(plain.stderr);
+        try std.testing.expect(std.mem.find(u8, plain.stdout, "hot") != null);
+        try std.testing.expect(std.mem.find(u8, plain.stdout, "skipme") == null);
+        for ([_][]const []const u8{ &.{src}, &.{"../proj/src"}, &.{ "src", hot } }) |given| {
+            try expectRun(proj, try std.mem.concat(arena, []const u8, &.{ options, given }), plain.term.exited, plain.stdout, plain.stderr);
+        }
+    }
+
+    const without = try runGnarl(proj, &.{ "--all", "--format", "csv", "--exclude", hot, "." });
+    defer std.testing.allocator.free(without.stdout);
+    defer std.testing.allocator.free(without.stderr);
+    try std.testing.expect(std.mem.find(u8, without.stdout, "hot.zig") == null);
+
+    // A baseline written by one spelling holds for another, and a function
+    // is named by any.
+    const written = try runGnarl(proj, &.{ "--update-baseline", src });
+    defer std.testing.allocator.free(written.stdout);
+    defer std.testing.allocator.free(written.stderr);
+    try expectRun(proj, &.{ "--check", "../proj/src" }, 0, "", "");
+    const at = try std.mem.concat(arena, u8, &.{ hot, ":1" });
+    const explained = try runGnarl(proj, &.{ "--explain", at });
+    defer std.testing.allocator.free(explained.stdout);
+    defer std.testing.allocator.free(explained.stderr);
+    try std.testing.expectStringStartsWith(explained.stdout, "src" ++ std.Io.Dir.path.sep_str ++ "hot.zig:1  h  (hot code)");
+    try std.testing.expectEqualStrings("", explained.stderr);
+    const listed = try runGnarl(proj, &.{ "--format", "csv", "--function", at });
+    defer std.testing.allocator.free(listed.stdout);
+    defer std.testing.allocator.free(listed.stderr);
+    try std.testing.expect(std.mem.find(u8, listed.stdout, "hot.zig,1,") != null);
+    try std.testing.expectEqualStrings("", listed.stderr);
+
+    // What is elsewhere is read, and a note says what does not reach it.
+    const noted = "gnarl: ../other: note: outside the current directory, which complexity.zon's globs";
+    try expectNote(proj, &.{ "--all", "../other" }, noted ++ " are written from: ");
+    try expectNote(proj, &.{ "--check", "../other" }, noted ++ " and the baseline are written from: ");
+    try proj.deleteFile(io, "complexity.zon");
+    try expectNote(proj, &.{ "--check", "../other" }, "gnarl: ../other: note: outside the current directory, which the baseline is written from: ");
+    try expectNote(proj, &.{ "--all", "../other" }, "");
+}
+
+/// Runs gnarl in `dir`, which must exit 0 with one line on stderr that
+/// starts with `note`, or none when that is "".
+fn expectNote(dir: Io.Dir, argv: []const []const u8, note: []const u8) !void {
+    const r = try runGnarl(dir, argv);
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    try std.testing.expectStringStartsWith(r.stderr, note);
+    try std.testing.expectEqual(@intFromBool(note.len > 0), std.mem.countScalar(u8, r.stderr, '\n'));
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
 }
 
 test "in a repository git cannot answer for, what it ignores is read, and a warning says so" {
