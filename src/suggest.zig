@@ -130,7 +130,9 @@ fn estimate(arena: Allocator, tree: *const Ast, function: functions.Function, sp
 
 /// Each statement of each block in the function's own code, and each
 /// block's statements together when there are two or more; not the whole
-/// body, which is the function itself.
+/// body, which is the function itself. And each body written without
+/// braces, where it has its lines to itself: a cut is told as lines, and
+/// those of `.a => |x| f(x),` hold the prong's `x` too.
 fn spans(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error![]const [2]Ast.TokenIndex {
     const body = switch (tree.nodeTag(function)) {
         .fn_decl => tree.nodeData(function).node_and_node[1],
@@ -143,7 +145,10 @@ fn spans(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Err
         switch (tree.nodeTag(node)) {
             .fn_decl, .test_decl => continue,
             .block_two, .block_two_semicolon, .block, .block_semicolon => try blockSpans(arena, tree, node, node == body, &out),
-            else => {},
+            else => for (regions.bodies(tree, node)) |b| {
+                const bare = b orelse continue;
+                if (!regions.isBlock(tree, bare) and hasOwnLines(tree, bare)) try out.append(arena, .{ tree.firstToken(bare), tree.lastToken(bare) });
+            },
         }
         try children.append(arena, tree, node, &stack);
     }
@@ -157,6 +162,15 @@ fn blockSpans(arena: Allocator, tree: *const Ast, block: Node.Index, is_body: bo
     if (statements.len >= 2 and !is_body) try out.append(arena, .{ tree.firstToken(statements[0]), tree.lastToken(statements[statements.len - 1]) });
 }
 
+/// Whether no token that is not `node`'s is on the lines it spans, the
+/// `,` or `;` that ends it aside.
+fn hasOwnLines(tree: *const Ast, node: Node.Index) bool {
+    const first = tree.firstToken(node);
+    var after = tree.lastToken(node) + 1;
+    if (tree.tokenTag(after) == .comma or tree.tokenTag(after) == .semicolon) after += 1;
+    return !tree.tokensOnSameLine(first - 1, first) and !tree.tokensOnSameLine(after - 1, after);
+}
+
 test "worthIt: a tenth, rounded up, of as much as a u32 holds" {
     const most = std.math.maxInt(u32);
     const totals: Totals = .{ .cyclomatic = 1, .cognitive = most, .lines = 1 };
@@ -166,10 +180,38 @@ test "worthIt: a tenth, rounded up, of as much as a u32 holds" {
     try std.testing.expect(!worthIt(.{ .cognitive = 3 }, .{ .cyclomatic = 1, .cognitive = 31, .lines = 1 }));
 }
 
-test "the prongs of a switch that holds it all are the cuts, best first" {
+/// Expects the best three cuts of `source`'s first function to be `want`.
+fn expectCuts(source: [:0]const u8, want: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var tree = try Ast.parse(arena, source, .{});
+    try std.testing.expectEqual(0, tree.errors.len);
+    const function = (try functions.list(arena, &tree))[0];
+    const cyclomatic = @import("cyclomatic.zig");
+    const cognitive = @import("cognitive.zig");
+    const lines = @import("lines.zig");
+    const decided = try comptime_known.of(arena, &tree, function);
+    const totals: Totals = .{
+        .cyclomatic = try cyclomatic.count(arena, &tree, function.node, decided),
+        .cognitive = try cognitive.count(arena, &tree, function.node, decided),
+        .lines = try lines.count(arena, &tree, function.node),
+    };
+    const found = try best(arena, &tree, function, decided, totals, 3);
+    var got: std.ArrayList(u8) = .empty;
+    for (found) |c| {
+        try got.print(arena, "{d}-{d} keeps {d}/{d} lifts {d}/{d} params {d} gives {d} leaving {d}\n", .{
+            tree.tokenLocation(0, c.first).line + 1, tree.tokenLocation(0, c.last).line + 1,
+            c.extracted.rest.cognitive,              c.extracted.rest.cyclomatic,
+            c.extracted.helper.cognitive,            c.extracted.helper.cyclomatic,
+            c.extracted.helper.params,               c.gives,
+            c.leaving,
+        });
+    }
+    try std.testing.expectEqualStrings(want, got.items);
+}
+
+test "the prongs of a switch that holds it all are the cuts, best first" {
     const source =
         \\fn pick(rows: []const Row, selectors: []const Selector, picked: []bool) void {
         \\    for (selectors) |selector| {
@@ -200,35 +242,62 @@ test "the prongs of a switch that holds it all are the cuts, best first" {
         \\    }
         \\}
     ;
-    var tree = try Ast.parse(arena, source, .{});
-    try std.testing.expectEqual(0, tree.errors.len);
-    const function = (try functions.list(arena, &tree))[0];
-    const cyclomatic = @import("cyclomatic.zig");
-    const cognitive = @import("cognitive.zig");
-    const lines = @import("lines.zig");
-    const decided = try comptime_known.of(arena, &tree, function);
-    const totals: Totals = .{
-        .cyclomatic = try cyclomatic.count(arena, &tree, function.node, decided),
-        .cognitive = try cognitive.count(arena, &tree, function.node, decided),
-        .lines = try lines.count(arena, &tree, function.node),
-    };
-    const found = try best(arena, &tree, function, decided, totals, 3);
-    var got: std.ArrayList(u8) = .empty;
-    for (found) |c| {
-        try got.print(arena, "{d}-{d} keeps {d}/{d} lifts {d}/{d} params {d} gives {d} leaving {d}\n", .{
-            tree.tokenLocation(0, c.first).line + 1, tree.tokenLocation(0, c.last).line + 1,
-            c.extracted.rest.cognitive,              c.extracted.rest.cyclomatic,
-            c.extracted.helper.cognitive,            c.extracted.helper.cyclomatic,
-            c.extracted.helper.params,               c.gives,
-            c.leaving,
-        });
-    }
     // Each prong's body: lifting .at's leaves pick 12 cognitive and makes a
     // function of 6, taking rows, at and picked and giving back any; .name's
     // likewise. The if after the switch takes away too little to name.
-    try std.testing.expectEqualStrings(
+    try expectCuts(source,
         \\6-17 keeps 12/7 lifts 6/5 params 3 gives 1 leaving 0
         \\20-23 keeps 19/9 lifts 3/3 params 3 gives 1 leaving 0
         \\
-    , got.items);
+    );
+}
+
+test "a body without braces is a cut where its lines hold nothing else" {
+    try expectCuts(
+        \\fn standard(cpu: Cpu, abi: Abi) Linker {
+        \\    return if (abi.musl)
+        \\        switch (cpu.arch) {
+        \\            .arm => if (cpu.hard and cpu.big) one else two,
+        \\            .x86 => if (cpu.wide and cpu.big) three else four,
+        \\            else => none,
+        \\        }
+        \\    else
+        \\        switch (cpu.arch) {
+        \\            .arm => if (cpu.hard) five else six,
+        \\            .x86 => if (cpu.wide) seven else eight,
+        \\            else => none,
+        \\        };
+        \\}
+    ,
+        \\3-7 keeps 9/6 lifts 7/7 params 1 gives 0 leaving 0
+        \\9-13 keeps 11/8 lifts 5/5 params 1 gives 0 leaving 0
+        \\
+    );
+    // Each loop would leave `pick` less than the `if` in it does, but its
+    // lines hold the prong's `at` or `name` as well.
+    try expectCuts(
+        \\fn pick(rows: []const Row, selector: Selector, out: *List) void {
+        \\    switch (selector) {
+        \\        .at => |at| for (rows) |row| {
+        \\            if (row.a == at.a) {
+        \\                if (row.b == at.b or row.c) out.add(row);
+        \\            } else if (row.d) {
+        \\                while (out.next()) |n| if (n == at.a) out.drop(n);
+        \\            }
+        \\        },
+        \\        .name => |name| for (rows) |row| {
+        \\            if (row.name == name) {
+        \\                if (row.b or row.c) out.add(row);
+        \\            } else if (row.d) {
+        \\                while (out.next()) |n| if (n == name) out.drop(n);
+        \\            }
+        \\        },
+        \\        .none => {},
+        \\    }
+        \\}
+    ,
+        \\4-8 keeps 23/12 lifts 10/7 params 3 gives 0 leaving 0
+        \\11-15 keeps 23/12 lifts 10/7 params 3 gives 0 leaving 0
+        \\
+    );
 }
