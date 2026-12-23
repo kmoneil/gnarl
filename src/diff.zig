@@ -121,10 +121,15 @@ pub const File = struct {
     /// As gnarl prints it, relative to the current directory: `../a.zig`
     /// for one above it.
     path: []const u8,
-    /// As git names it, with `/`, relative to the top of the work tree.
-    git_path: []const u8,
-    status: enum { added, modified, removed },
+    /// git's name for its bytes at the commit, to ask `Blobs` for; null
+    /// for a file added.
+    old: ?[]const u8,
+    /// Whether the work tree has it no more.
+    removed: bool = false,
 };
+
+/// The most of a file's bytes read: `Ast` offsets are 32-bit.
+const max_blob_bytes = std.math.maxInt(u32);
 
 const Git = struct { ok: bool, stdout: []const u8, stderr: []const u8 };
 
@@ -182,23 +187,14 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
     const within: []const []const u8 = if (paths.len > 0) paths else &.{":/"};
     var argv: std.ArrayList([]const u8) = .empty;
     // `diff.relative` would have it leave out what is above.
-    try argv.appendSlice(arena, &.{ "git", "-c", "diff.relative=false", "diff", "--name-status", "--no-renames", "-z", ref, "--" });
+    try argv.appendSlice(arena, &.{ "git", "-c", "diff.relative=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", ref, "--" });
     try argv.appendSlice(arena, within);
     const changed = (try git(arena, io, argv.items)).?;
     if (!changed.ok) {
         try said.fail("--diff", "git diff: {s}", .{std.mem.trim(u8, changed.stderr, " \n")});
         return null;
     }
-    var it = std.mem.splitScalar(u8, changed.stdout, 0);
-    while (it.next()) |status| {
-        if (status.len == 0) continue;
-        const path = it.next() orelse break;
-        try found.add(path, switch (status[0]) {
-            'A' => .added,
-            'D' => .removed,
-            else => .modified,
-        });
-    }
+    try found.addChanges(changed.stdout);
 
     argv.clearRetainingCapacity();
     try argv.appendSlice(arena, &.{ "git", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--" });
@@ -206,7 +202,10 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
     const untracked = (try git(arena, io, argv.items)).?;
     if (untracked.ok) {
         var new = std.mem.splitScalar(u8, untracked.stdout, 0);
-        while (new.next()) |path| if (path.len > 0) try found.add(path, .added);
+        while (new.next()) |path| if (path.len > 0) {
+            const name = try found.nameOf(path) orelse continue;
+            if (!try isLink(io, name)) try found.files.append(arena, .{ .path = name, .old = null });
+        };
     }
     try dropGlobbed(arena, &found.files, paths, excludes.globs);
     std.mem.sort(File, found.files.items, {}, byPath);
@@ -222,17 +221,82 @@ const Found = struct {
     excludes: []const []const u8,
     files: std.ArrayList(File) = .empty,
 
-    fn add(f: *Found, git_path: []const u8, status: @FieldType(File, "status")) Allocator.Error!void {
-        const up, const below = fromPrefix(f.prefix, git_path);
-        if (!std.mem.endsWith(u8, git_path, ".zig") or walk.skipped(below)) return;
-        var path: std.ArrayList(u8) = .empty;
-        for (0..up) |_| try path.appendSlice(f.arena, "../");
-        try path.appendSlice(f.arena, below);
-        const clean = try std.Io.Dir.path.resolveAlloc(f.arena, &.{path.items});
-        if (walk.excluded(clean, f.excludes)) return;
-        try f.files.append(f.arena, .{ .path = clean, .git_path = git_path, .status = status });
+    /// Adds each file `git diff --raw -z` names: for each,
+    /// `:<mode> <mode> <blob> <blob> <status>` and its path, each ended by
+    /// a zero byte, the first of a pair being the commit's side. A
+    /// symbolic link or a submodule is no file on its side, as the walk
+    /// has it.
+    fn addChanges(f: *Found, raw: []const u8) Allocator.Error!void {
+        var it = std.mem.splitScalar(u8, raw, 0);
+        while (it.next()) |entry| {
+            var fields = std.mem.tokenizeAny(u8, entry, ": ");
+            const was = isFile(fields.next() orelse continue);
+            const is = isFile(fields.next() orelse continue);
+            const blob = fields.next() orelse continue;
+            const path = it.next() orelse return;
+            if (!was and !is) continue;
+            const name = try f.nameOf(path) orelse continue;
+            try f.files.append(f.arena, .{ .path = name, .old = if (was) blob else null, .removed = !is });
+        }
+    }
+
+    /// `path`, from the top of the work tree, as gnarl names it; null for
+    /// one the diff leaves out.
+    fn nameOf(f: *const Found, path: []const u8) Allocator.Error!?[]const u8 {
+        const up, const below = fromPrefix(f.prefix, path);
+        if (!std.mem.endsWith(u8, path, ".zig") or walk.skipped(below)) return null;
+        var name: std.ArrayList(u8) = .empty;
+        for (0..up) |_| try name.appendSlice(f.arena, "../");
+        try name.appendSlice(f.arena, below);
+        const clean = try std.Io.Dir.path.resolveAlloc(f.arena, &.{name.items});
+        return if (walk.excluded(clean, f.excludes)) null else clean;
     }
 };
+
+/// Whether git's `mode` is a file's: 100644 or 100755, and not a link's
+/// (120000), a submodule's (160000) or that of nothing there (000000).
+fn isFile(mode: []const u8) bool {
+    return std.mem.startsWith(u8, mode, "100");
+}
+
+fn isLink(io: Io, path: []const u8) Io.Cancelable!bool {
+    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        // Reading it says what is wrong.
+        else => return false,
+    };
+    return stat.kind == .sym_link;
+}
+
+test "addChanges: files on the side they are files, by blob; links, submodules and what is left out are not" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var found: Found = .{ .arena = arena, .prefix = "", .excludes = &.{"out"} };
+    try found.addChanges(":100644 100644 aa 00 M\x00edited.zig\x00" ++
+        ":000000 100755 00 00 A\x00added.zig\x00" ++
+        ":100644 000000 bb 00 D\x00gone.zig\x00" ++
+        ":100644 120000 cc 00 T\x00now_a_link.zig\x00" ++
+        ":120000 100644 dd 00 T\x00was_a_link.zig\x00" ++
+        ":120000 120000 ee 00 M\x00link.zig\x00" ++
+        ":160000 160000 ff 00 M\x00module.zig\x00" ++
+        ":100644 100644 ab 00 M\x00two\nlines.zig\x00" ++
+        ":100644 100644 ac 00 M\x00.hidden/a.zig\x00" ++
+        ":100644 100644 ad 00 M\x00out/a.zig\x00" ++
+        ":100644 100644 ae 00 M\x00notes.txt\x00");
+    var got: std.ArrayList(u8) = .empty;
+    for (found.files.items) |file| try got.print(arena, "{s} {?s}{s}\n", .{ file.path, file.old, if (file.removed) " removed" else "" });
+    try std.testing.expectEqualStrings(
+        \\edited.zig aa
+        \\added.zig null
+        \\gone.zig bb removed
+        \\now_a_link.zig cc removed
+        \\was_a_link.zig null
+        \\two
+        \\lines.zig ab
+        \\
+    , got.items);
+}
 
 /// The way from the directory `prefix` to `path`, both from the top of the
 /// work tree: how many directories up, and then what path down.
@@ -283,14 +347,14 @@ test "dropGlobbed: what a glob covers below the path named, not the path named" 
     const arena = arena_state.allocator();
     // Cleaned, as changedFiles cleans what git lists: `\` on Windows.
     const all = [_]File{
-        .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{"src/a.zig"}), .git_path = "src/a.zig", .status = .modified },
-        .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{"test/golden/f.zig"}), .git_path = "test/golden/f.zig", .status = .modified },
+        .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{"src/a.zig"}), .old = "aa" },
+        .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{"test/golden/f.zig"}), .old = "bb" },
     };
     var files: std.ArrayList(File) = .empty;
     try files.appendSlice(arena, &all);
     try dropGlobbed(arena, &files, &.{"."}, &.{"test/golden"});
     try std.testing.expectEqual(1, files.items.len);
-    try std.testing.expectEqualStrings("src/a.zig", files.items[0].git_path);
+    try std.testing.expectEqualStrings("aa", files.items[0].old.?);
 
     files.clearRetainingCapacity();
     try files.appendSlice(arena, &all);
@@ -302,11 +366,111 @@ fn byPath(_: void, a: File, b: File) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
-/// The file at `ref`, as git has it, ready to parse.
-pub fn oldSource(arena: Allocator, io: Io, ref: []const u8, file: File) Error!?[:0]u8 {
-    const shown = try git(arena, io, &.{ "git", "show", try arena.print("{s}:{s}", .{ ref, file.git_path }) }) orelse return null;
-    if (!shown.ok) return null;
-    return try arena.dupeSentinel(u8, shown.stdout, 0);
+/// What git keeps, asked for by name of one `git cat-file --batch`, which
+/// is started by the first question and runs until `stop`: a git started
+/// for each file is most of what a large diff costs. Holds its own
+/// buffers, so it is not to be moved once asked.
+pub const Blobs = struct {
+    io: Io,
+    /// Where git runs: the current directory, but for a test.
+    cwd: std.process.Child.Cwd = .inherit,
+    child: ?std.process.Child = null,
+    asking: Io.File.Writer = undefined,
+    answers: Io.File.Reader = undefined,
+    asking_buffer: [128]u8 = undefined,
+    answers_buffer: [4096]u8 = undefined,
+
+    /// The blob `name`, ready to parse; null when git has none by that
+    /// name, or gave no answer.
+    pub fn read(b: *Blobs, arena: Allocator, name: []const u8) Error!?[:0]u8 {
+        return b.ask(arena, name) catch |err| {
+            // Nothing says how much of an answer is still to come, so the
+            // next question is for a git of its own.
+            const canceled = b.child != null and
+                ((b.asking.err orelse error.Unexpected) == error.Canceled or (b.answers.err orelse error.Unexpected) == error.Canceled);
+            b.stop();
+            if (canceled) return error.Canceled;
+            return switch (err) {
+                error.OutOfMemory, error.Canceled => |e| e,
+                else => null,
+            };
+        };
+    }
+
+    pub fn stop(b: *Blobs) void {
+        if (b.child) |*child| child.kill(b.io);
+        b.child = null;
+    }
+
+    fn ask(b: *Blobs, arena: Allocator, name: []const u8) !?[:0]u8 {
+        if (b.child == null) try b.start();
+        try b.asking.interface.print("{s}\n", .{name});
+        try b.asking.interface.flush();
+        const r = &b.answers.interface;
+        // `<name> blob <bytes>`, the bytes and a newline; or
+        // `<name> missing`.
+        var words = std.mem.tokenizeAny(u8, try r.takeDelimiterInclusive('\n'), " \n");
+        _ = words.next();
+        const kind = words.next() orelse return error.NoAnswer;
+        if (std.mem.eql(u8, kind, "missing")) return null;
+        const size = try std.fmt.parseInt(u64, words.next() orelse return error.NoAnswer, 10);
+        if (size > max_blob_bytes) return error.TooLarge;
+        const source = try arena.allocSentinel(u8, @intCast(size), 0);
+        try r.readSliceAll(source);
+        if (try r.takeByte() != '\n') return error.NoAnswer;
+        return source;
+    }
+
+    fn start(b: *Blobs) !void {
+        const child = try std.process.spawn(b.io, .{
+            .argv = &.{ "git", "cat-file", "--batch" },
+            .cwd = b.cwd,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        b.asking = .initStreaming(child.stdin.?, b.io, &b.asking_buffer);
+        b.answers = .initStreaming(child.stdout.?, b.io, &b.answers_buffer);
+        b.child = child;
+    }
+};
+
+test "Blobs: each by its name, whatever its size; one git has not, and the next all the same" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try walk.needGit(arena, io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long = @as([9000]u8, @splat('x')) ++ "\n";
+    const texts = [_][]const u8{ "", "one\n", long, "no newline", "missing\n" };
+    _ = try std.process.run(arena, io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .dir = tmp.dir } });
+    var names: [texts.len][]const u8 = undefined;
+    for (texts, &names) |data, *name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = data });
+        const r = try std.process.run(arena, io, .{ .argv = &.{ "git", "hash-object", "-w", "--no-filters", "f" }, .cwd = .{ .dir = tmp.dir } });
+        name.* = std.mem.trimEnd(u8, r.stdout, "\r\n");
+    }
+
+    var blobs: Blobs = .{ .io = io, .cwd = .{ .dir = tmp.dir } };
+    defer blobs.stop();
+    for (0..2) |_| {
+        for (names, texts) |name, text| {
+            try std.testing.expectEqualStrings(text, (try blobs.read(arena, name)).?);
+            try std.testing.expectEqual(null, try blobs.read(arena, "1111111111111111111111111111111111111111"));
+        }
+        // One git was started for them all; stopped, another is.
+        const child = blobs.child.?.id;
+        _ = try blobs.read(arena, names[1]);
+        try std.testing.expectEqual(child, blobs.child.?.id);
+        blobs.stop();
+    }
+
+    // With no repository to ask of, there is no answer.
+    var nowhere: Blobs = .{ .io = io, .cwd = .{ .path = "/" } };
+    defer nowhere.stop();
+    try std.testing.expectEqual(null, try nowhere.read(arena, names[1]));
 }
 
 /// One side of a file: its functions' rows, keys and own text.
