@@ -54,7 +54,8 @@ const usage = synopsis ++
     \\a number over its warning threshold is marked !, over its critical
     \\one !!. Hidden files and directories, zig-out and zig-pkg are
     \\skipped, and in a git work tree what git ignores, unless the file or
-    \\directory is named outright.
+    \\directory is named outright. So is a symbolic link: what it leads to
+    \\is read where it is.
     \\
     \\gnarl reads only the paths it is given; with none, it prints the
     \\usage above and exits 2.
@@ -327,13 +328,14 @@ fn nameable(c: Context, comptime File: type, files: []const File) ![]const File 
 
 fn collectPath(c: Context, arg: []const u8, files: *std.ArrayList([]const u8)) !void {
     const before = files.items.len;
-    walk.collect(c.arena, c.io, c.cwd, arg, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, files, .{ .git = !c.run.no_ignore }) catch |err| switch (err) {
+    const errors = c.said.errors();
+    walk.collect(c.arena, c.io, c.cwd, arg, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, files, c.said, .{ .git = !c.run.no_ignore }) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return c.said.fail(arg, "{t}", .{err}),
     };
     // Listing nothing would read exactly like a directory with no
-    // functions in it.
-    if (files.items.len == before) {
+    // functions in it, unless what kept it from being listed was said.
+    if (files.items.len == before and c.said.errors() == errors) {
         try c.said.fail(arg, "no .zig file to read (hidden files and directories, zig-out, zig-pkg, excluded paths and what git ignores are skipped)", .{});
     }
 }
@@ -1308,6 +1310,11 @@ fn optionValue(args: []const []const u8, i: *usize, name: []const u8) ?[]const u
 /// What gnarl writes when run in `dir` with `argv`. Free both with
 /// `std.testing.allocator`.
 fn runGnarl(dir: Io.Dir, argv: []const []const u8) !std.process.RunResult {
+    return runGnarlIn(dir, argv, null);
+}
+
+/// As `runGnarl`, in the environment `environ`; null for the test's own.
+fn runGnarlIn(dir: Io.Dir, argv: []const []const u8, environ: ?*const std.process.Environ.Map) !std.process.RunResult {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const exe = try Io.Dir.cwd().realPathFileAlloc(io, test_options.gnarl_exe, gpa);
@@ -1316,7 +1323,7 @@ fn runGnarl(dir: Io.Dir, argv: []const []const u8) !std.process.RunResult {
     defer full.deinit(gpa);
     try full.append(gpa, exe);
     try full.appendSlice(gpa, argv);
-    return std.process.run(gpa, io, .{ .argv = full.items, .cwd = .{ .dir = dir } });
+    return std.process.run(gpa, io, .{ .argv = full.items, .cwd = .{ .dir = dir }, .environ_map = environ });
 }
 
 /// Runs git in `dir`, which must exit 0.
@@ -1400,6 +1407,85 @@ test "in a git work tree, what git ignores is not read; --no-ignore reads it" {
     defer std.testing.allocator.free(all.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 2 }, all.term);
     try std.testing.expect(std.mem.startsWith(u8, all.stderr, "gnarl: _tmp" ++ std.Io.Dir.path.sep_str ++ "b.zig:1:7: "));
+}
+
+test "in a repository git cannot answer for, what it ignores is read, and a warning says so" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try walk.needGit(arena, io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/ignored");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.gitignore", .data = "ignored/\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/a.zig", .data = "fn a() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/ignored/i.zig", .data = "fn i() void {}\n" });
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try runGit(arena, proj, &.{ "init", "-q" });
+
+    // With no git to run, and with one that takes the repository for
+    // another user's, as in a container that mounts it.
+    var no_git = try std.testing.environ.createMap(arena);
+    try no_git.put("PATH", "");
+    var not_owned = try std.testing.environ.createMap(arena);
+    try not_owned.put("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+    try not_owned.put("GIT_CONFIG_NOSYSTEM", "1");
+    try not_owned.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    const could_not = "gnarl: .: warning: what git ignores is read here too, as git could not say what that is: ";
+    for ([_]*const std.process.Environ.Map{ &no_git, &not_owned }, [_][]const u8{ "git did not run: ", "fatal: " }) |environ, why| {
+        const r = try runGnarlIn(proj, &.{ "--all", "--format", "csv", "." }, environ);
+        defer std.testing.allocator.free(r.stdout);
+        defer std.testing.allocator.free(r.stderr);
+        try std.testing.expect(std.mem.find(u8, r.stdout, "i.zig,1,") != null);
+        try std.testing.expectStringStartsWith(r.stderr, try std.mem.concat(arena, u8, &.{ could_not, why }));
+        try std.testing.expectEqual(1, std.mem.countScalar(u8, r.stderr, '\n'));
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+
+        // Not asked, git has nothing to say.
+        const whole = try runGnarlIn(proj, &.{ "--all", "--no-ignore", "." }, environ);
+        defer std.testing.allocator.free(whole.stdout);
+        defer std.testing.allocator.free(whole.stderr);
+        try std.testing.expectEqualStrings("", whole.stderr);
+    }
+}
+
+test "a directory that cannot be entered is named, once, and the rest is read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try walk.needGit(arena, io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/locked/deep");
+    try tmp.dir.createDirPath(io, "proj/sub");
+    for ([_][]const u8{ "proj/a.zig", "proj/locked/l.zig", "proj/locked/m.zig", "proj/locked/deep/n.zig", "proj/sub/b.zig" }) |sub_path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "fn f() void {}\n" });
+    }
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    try runGit(arena, proj, &.{ "init", "-q" });
+    try commitAll(arena, proj);
+    try proj.setFilePermissions(io, "locked", .fromMode(0), .{});
+    defer proj.setFilePermissions(io, "locked", .fromMode(0o755), .{}) catch {};
+    // Nothing is locked to root, or to one an access list lets in.
+    if (proj.access(io, "locked/l.zig", .{})) return error.SkipZigTest else |_| {}
+
+    for ([_][]const []const u8{ &.{ "--all", "." }, &.{ "--all", "--no-ignore", "." } }) |argv| {
+        try expectRun(proj, argv, 2,
+            \\cyclomatic  cognitive  lines  nesting  params  weighted  location     function
+            \\       1          0      1        0       0         0    a.zig:1      f
+            \\       1          0      1        0       0         0    sub/b.zig:1  f
+            \\
+            \\2 functions in 2 files: 0 over a critical threshold (!!), 0 more over a warning one (!).
+            \\
+        ++ thresholds_line, "gnarl: locked: AccessDenied\n");
+    }
 }
 
 /// A function of `ifs` ifs, cyclomatic ifs + 1, named `name`.
