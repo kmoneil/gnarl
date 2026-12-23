@@ -868,7 +868,7 @@ fn writeRegionsXml(w: *Writer, e: Explanation) Writer.Error!void {
     try w.writeAll("      <regions>\n");
     for (e.regions) |r| {
         try w.writeAll("        <region");
-        inline for (.{ "first_line", "last_line", "statements", "cyclomatic", "cognitive", "lines", "nesting" }) |field| try formats.attrInt(w, field, @field(r, field));
+        inline for (.{ "first_line", "last_line", "statements", "cyclomatic", "cognitive", "lines", "nesting", "level" }) |field| try formats.attrInt(w, field, @field(r, field));
         try formats.attr(w, "text", r.text);
         try w.writeAll("/>\n");
     }
@@ -1909,6 +1909,164 @@ test "write: xml, csv and tsv say what json does" {
         try std.testing.expectEqualStrings("cyclomatic", table[3][3]);
         try std.testing.expectEqualStrings("if", table[3][4]);
         try std.testing.expectEqualStrings("3:9", table[3][5]);
+    }
+}
+
+/// Asserts `element` says all that the json object `value` does: each
+/// number and text as an attribute, each object as a child, each item of a
+/// list as a child named as the list is.
+fn expectSameFields(value: std.json.Value, element: formats.Element) !void {
+    const object = value.object;
+    var children: usize = 0;
+    var attributes: usize = 0;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        errdefer std.debug.print("{s} in <{s}>\n", .{ name, element.name });
+        switch (entry.value_ptr.*) {
+            .integer => |n| {
+                attributes += 1;
+                try std.testing.expectEqual(n, try std.fmt.parseInt(i64, element.get(name) orelse return error.NoAttribute, 10));
+            },
+            .string => |s| {
+                attributes += 1;
+                try std.testing.expectEqualStrings(s, element.get(name) orelse return error.NoAttribute);
+            },
+            .object => {
+                children += 1;
+                try expectSameFields(entry.value_ptr.*, element.child(name) orelse return error.NoChild);
+            },
+            .array => |list| {
+                var i: usize = 0;
+                for (element.children) |c| if (std.mem.eql(u8, c.name, name)) {
+                    if (i == list.items.len) return error.TooMany;
+                    try expectSameFields(list.items[i], c);
+                    i += 1;
+                };
+                try std.testing.expectEqual(list.items.len, i);
+                children += i;
+            },
+            else => return error.Unexpected,
+        }
+    }
+    try std.testing.expectEqual(children, element.children.len);
+    try std.testing.expectEqual(attributes, element.attrs.len);
+}
+
+/// The value of the row of `table` for `metric` that counts `construct` at
+/// `at`; an error when there is not one.
+fn rowValue(table: []const []const []const u8, metric: []const u8, construct: []const u8, at: []const u8) !i64 {
+    var found: ?i64 = null;
+    for (table[1..]) |row| {
+        if (!std.mem.eql(u8, row[3], metric) or !std.mem.eql(u8, row[4], construct) or !std.mem.eql(u8, row[5], at)) continue;
+        if (found != null) return error.GivenTwice;
+        found = try std.fmt.parseInt(i64, row[6], 10);
+    }
+    return found orelse {
+        std.debug.print("no row {s} {s} {s}\n", .{ metric, construct, at });
+        return error.NoRow;
+    };
+}
+
+/// Asserts the rows of `table` under `metric` say what the json `range`
+/// does.
+fn expectRangeRows(arena: Allocator, table: []const []const []const u8, metric: []const u8, range: std.json.Value) !void {
+    const object = range.object;
+    const at = try arena.print("{d}-{d}", .{ object.get("first_line").?.integer, object.get("last_line").?.integer });
+    for ([_][]const u8{ "cyclomatic", "cognitive", "depth", "lines", "nesting" }) |name| {
+        try std.testing.expectEqual(object.get(name).?.integer, try rowValue(table, metric, name, at));
+    }
+    for ([_][]const u8{ "helper", "rest" }) |part| {
+        var it = object.get("extracted").?.object.get(part).?.object.iterator();
+        while (it.next()) |entry| {
+            try std.testing.expectEqual(entry.value_ptr.integer, try rowValue(table, metric, try arena.print("{s}.{s}", .{ part, entry.key_ptr.* }), at));
+        }
+    }
+    for (object.get("leaving").?.array.items) |l| {
+        const where = try arena.print("{d}:{d}", .{ l.object.get("line").?.integer, l.object.get("column").?.integer });
+        try std.testing.expectEqual(1, try rowValue(table, metric, l.object.get("construct").?.string, where));
+    }
+    for ([_][]const u8{ "needs", "gives" }) |list| {
+        var i: usize = 0;
+        for (table[1..]) |row| if (std.mem.eql(u8, row[3], metric) and std.mem.eql(u8, row[4], list) and std.mem.eql(u8, row[5], at)) {
+            try std.testing.expectEqualStrings(object.get(list).?.array.items[i].object.get("name").?.string, row[7]);
+            i += 1;
+        };
+        try std.testing.expectEqual(object.get(list).?.array.items.len, i);
+    }
+}
+
+test "write: a function's regions, a range and each suggestion are the same in xml, csv and tsv as in json" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\fn long(xs: []const u8, a: u8, b: u8) !u8 {
+        \\    var total: u8 = 0;
+        \\    var seen: u8 = 0;
+        \\    for (xs) |x| {
+        \\        if (x == a) {
+        \\            if (x > b) { if (a > b) total += x; } else if (x < b) { seen += 1; }
+        \\            if (x > 1 and a > 1 or b > 1) { while (seen < x) : (seen += 1) { if (seen == a) break; } }
+        \\        }
+        \\        if (x == b) {
+        \\            if (x > a) { if (a > b) total += x; } else if (x < a) { seen += 1; }
+        \\            if (x > 2 and a > 2 or b > 2) { while (seen < x) : (seen += 1) { if (seen == b) return error.Full; } }
+        \\        }
+        \\    }
+        \\    return total + seen;
+        \\}
+    ;
+    // Lines 9 to 12 read what is above them, change both variables, which
+    // the return below reads, and return from the function.
+    const explanations = (try explainSource(arena, source, &.{"a.zig:9-12"})).explanations;
+
+    var json: Writer.Allocating = .init(arena);
+    try write(&json.writer, .json, explanations, .{ .version = "0.0.0" });
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, json.written(), .{});
+    const want = doc.object.get("explanations").?.array.items[0].object;
+    const range = want.get("range").?;
+    // Each list has something in it, or nothing below reads it.
+    for ([_][]const u8{ "leaving", "needs", "gives" }) |list| try std.testing.expect(range.object.get(list).?.array.items.len > 0);
+    try std.testing.expect(want.get("suggestions").?.array.items.len > 0);
+    var parts: usize = 0;
+    for (want.get("regions").?.array.items) |r| parts += @intFromBool(r.object.get("level").?.integer > 0);
+    try std.testing.expect(parts > 1);
+
+    var xml: Writer.Allocating = .init(arena);
+    try write(&xml.writer, .xml, explanations, .{ .version = "0.0.0" });
+    const got = (try formats.readXml(arena, xml.written())).child("explanations").?.children[0];
+    try expectSameFields(range, got.child("range").?);
+    for ([_][2][]const u8{ .{ "regions", "region" }, .{ "suggestions", "suggestion" } }) |list| {
+        const items = want.get(list[0]).?.array.items;
+        const elements = got.child(list[0]).?.children;
+        try std.testing.expectEqual(items.len, elements.len);
+        for (items, elements) |item, element| {
+            try std.testing.expectEqualStrings(list[1], element.name);
+            try expectSameFields(item, element);
+        }
+    }
+
+    for ([_]report.Format{ .csv, .tsv }) |format| {
+        var out: Writer.Allocating = .init(arena);
+        try write(&out.writer, format, explanations, .{ .version = "0.0.0" });
+        const table = try formats.readDelimited(arena, if (format == .csv) .csv else .tsv, out.written());
+        try expectRangeRows(arena, table, "range", range);
+        for (want.get("suggestions").?.array.items) |s| try expectRangeRows(arena, table, "suggestion", s);
+        // A region and its first part may span the same lines, so the rows
+        // are read in order.
+        var i: usize = 0;
+        const regions_json = want.get("regions").?.array.items;
+        for (table[1..]) |row| if (std.mem.eql(u8, row[3], "region")) {
+            const names = [_][]const u8{ "cyclomatic", "cognitive", "lines", "nesting" };
+            const region = regions_json[i / names.len].object;
+            try std.testing.expectEqualStrings(names[i % names.len], row[4]);
+            try std.testing.expectEqualStrings(try arena.print("{d}-{d}", .{ region.get("first_line").?.integer, region.get("last_line").?.integer }), row[5]);
+            try std.testing.expectEqual(region.get(row[4]).?.integer, try std.fmt.parseInt(i64, row[6], 10));
+            try std.testing.expectEqualStrings(region.get("text").?.string, row[7]);
+            i += 1;
+        };
+        try std.testing.expectEqual(4 * regions_json.len, i);
     }
 }
 
