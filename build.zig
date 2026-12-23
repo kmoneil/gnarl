@@ -47,6 +47,9 @@ pub fn build(b: *std.Build) void {
     run_tests.has_side_effects = true;
     const test_step = b.step("test", "Run the tests");
     test_step.dependOn(&run_tests.step);
+    // For a bug planted to see that a test fails on it: under `test` the
+    // format check or gnarl on its own source may fail in a test's place.
+    b.step("test-unit", "Run the unit tests and the golden tables alone").dependOn(&run_tests.step);
 
     // `zig build check`: gnarl holds its own source to complexity.baseline,
     // so a function new and over a critical threshold, or above its number

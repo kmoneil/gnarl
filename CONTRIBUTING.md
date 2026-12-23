@@ -5,6 +5,7 @@ dependencies. `zig build` leaves the binary in `zig-out/bin/`.
 
 ```sh
 zig build test              # everything below, in one command
+zig build test-unit         # its unit tests and golden tables alone
 zig build lint              # zigvet and zigdep over gnarl's own source
 zig build fmt               # format the source as zig fmt does
 zig build test -Dupdate     # rewrite the golden tables after a deliberate rule change

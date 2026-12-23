@@ -382,11 +382,11 @@ test "returnedType: the container a return gives, whatever its kind; nothing els
     try std.testing.expectEqualStrings("struct struct union enum opaque - - - ", kinds.items);
 }
 
-test "every node is reached from the root exactly once" {
-    // Syntax chosen to use as many tags as possible, with the less common
-    // forms (asm, destructuring, sentinels, bit ranges, labeled switch) on
-    // purpose.
-    const source =
+test "every node is reached from the root exactly once, in source that has a node of every tag" {
+    // The less common forms (asm, destructuring, sentinels, bit ranges,
+    // labeled switch), then the ways to write each that have tags of their
+    // own: by how many, and by a comma after the last.
+    const forms =
         \\const std = @import("std");
         \\pub const E = error{ A, B } || error{C};
         \\const U = union(enum(u8)) { a: u8 align(4), b: void = {}, c };
@@ -437,11 +437,70 @@ test "every node is reached from the root exactly once" {
         \\    unreachable;
         \\}
     ;
+    const spellings =
+        \\const F = struct { a: u8 align(4) = 1, b: u8, c: u8 };
+        \\const G = struct { a: u8, b: u8, c: u8, };
+        \\const H = struct { a: u8, };
+        \\const I = enum(u8) { a, };
+        \\const J = union(enum) { a, b, c };
+        \\const K = union(enum) { a, b, c, };
+        \\const L = union(enum) { a, };
+        \\const M = union(enum(u8)) { a, };
+        \\extern fn one(a: u8) callconv(.c) void;
+        \\extern fn two(a: u8, b: u8) void;
+        \\fn g(a: u8, b: u8, s: [*:0]align(4) const u8) u8 {
+        \\    var v align(4) = a;
+        \\    v = a +| b - v *% a -% b;
+        \\    _ = [_]u8{1};
+        \\    _ = [_]u8{1,};
+        \\    _ = [_]u8{1, 2, 3,};
+        \\    _ = .{1, 2,};
+        \\    _ = .{1, 2, 3,};
+        \\    _ = F{ .a = 1 };
+        \\    _ = F{ .a = 1, };
+        \\    _ = F{ .a = 1, .b = 2, .c = 3 };
+        \\    _ = F{ .a = 1, .b = 2, .c = 3, };
+        \\    _ = .{ .a = 1, .b = 2, };
+        \\    _ = .{ .a = 1, .b = 2, .c = 3 };
+        \\    _ = .{ .a = 1, .b = 2, .c = 3, };
+        \\    _ = @as(u8, 1,);
+        \\    _ = @select(u8, a, b, v);
+        \\    _ = @select(u8, a, b, v,);
+        \\    h(a);
+        \\    h(a,);
+        \\    h(a, b);
+        \\    h(a, b,);
+        \\    _ = s[0..1];
+        \\    asm volatile ("nop");
+        \\    suspend {}
+        \\    resume @as(anyframe->u8, undefined);
+        \\    _ = anyframe;
+        \\    nosuspend h(a);
+        \\    for (s) |x| h(x);
+        \\    while (a < b) h(a);
+        \\    while (a < b) : (v += 1) h(a);
+        \\    if (a < b) h(a) else h(b);
+        \\    switch (a) { 0, 1 => {}, inline 2 => {}, else => {} }
+        \\    return v;
+        \\}
+        \\fn block() void { h(1); h(2); {} }
+    ;
     const gpa = std.testing.allocator;
-    var tree = try Ast.parse(gpa, source, .{});
-    defer tree.deinit(gpa);
-    try std.testing.expectEqual(0, tree.errors.len);
-    try expectReachesAll(gpa, &tree);
+    var seen: std.EnumSet(Node.Tag) = .empty;
+    for ([_][:0]const u8{ forms, spellings }) |source| {
+        var tree = try Ast.parse(gpa, source, .{});
+        defer tree.deinit(gpa);
+        try std.testing.expectEqual(0, tree.errors.len);
+        try expectReachesAll(gpa, &tree);
+        for (tree.nodes.items(.tag)) |tag| seen.insert(tag);
+    }
+    // One a later Zig adds has no source here until some is written.
+    var missing = false;
+    for (std.enums.values(Node.Tag)) |tag| if (!seen.contains(tag)) {
+        std.debug.print("no node here is a {t}\n", .{tag});
+        missing = true;
+    };
+    try std.testing.expect(!missing);
 }
 
 /// Walks `tree` from the root and asserts each node is visited once.

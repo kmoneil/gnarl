@@ -456,6 +456,7 @@ test "collect: .zig files under a directory, skipping build output and hidden fi
         "proj/sub/.#b.zig",
         "proj/zig-out/c.zig",
         "proj/zig-pkg/d.zig",
+        "proj/zig-cache/g.zig",
         "proj/.zig-cache/e.zig",
         "proj/.git/f.zig",
     }) |sub_path| {
@@ -618,6 +619,7 @@ test "skipped: hidden files, and what is inside a directory the walk leaves" {
     try std.testing.expect(skipped(".hidden/a.zig"));
     try std.testing.expect(skipped("x/zig-out/a.zig"));
     try std.testing.expect(skipped("zig-pkg/dep/a.zig"));
+    try std.testing.expect(skipped("zig-cache/o/a.zig"));
 }
 
 test "collect: an excluded directory is not walked into, an excluded file not listed" {
