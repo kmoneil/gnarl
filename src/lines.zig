@@ -181,11 +181,18 @@ pub fn explain(arena: Allocator, tree: *const Ast, function: Node.Index) Allocat
     var line: u32 = 0;
     var pos = start;
     var token = first;
+    // Which of the nested functions the token before is in.
+    var inside: ?usize = null;
     while (token <= last) : (token += 1) {
         const at = tree.tokenStart(token);
+        const above = line;
         line += @intCast(std.mem.countScalar(u8, source[pos..at], '\n'));
         pos = at;
         const in: Where = if (in_function.holds(token)) .function else if (in_type.holds(token)) .type else .own;
+        // The lines between two tokens of one function, blank or a
+        // comment, are its own.
+        if (in == .function and inside == in_function.next and line > above) @memset(seen[above + 1 .. line], .{ .nested = true });
+        inside = if (in == .function) in_function.next else null;
         seen[line].mark(tree.tokenTag(token), in);
     }
 
@@ -241,8 +248,13 @@ test "explain: every line from signature to closing brace in one kind" {
         \\        /// How many.
         \\        n: u8 = 0,
         \\        fn inner() void {
+        \\            // first
         \\            b();
+        \\
         \\        }
+        \\
+        \\        fn other() void {}
+        \\        // of neither
         \\    };
         \\    c(.{
         \\        .d = 1,
@@ -255,9 +267,11 @@ test "explain: every line from signature to closing brace in one kind" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const b = try explain(arena, &tree, (try functions.list(arena, &tree))[0].node);
-    // Counted: fn outer, a(), const S, n, c(.{, .d. Comment: // why, ///
-    // How many. Nested: fn inner, b(), its }. Closer: };, });, }.
-    try std.testing.expectEqual(Breakdown{ .span = 15, .counted = 6, .blank = 1, .comment = 2, .closer = 3, .nested = 3 }, b);
+    // Counted: fn outer, a(), const S, n, c(.{, .d. Blank: under a(), and
+    // between the two functions. Comment: // why, /// How many, // of
+    // neither. Nested: inner's five, a comment and a blank line in them,
+    // and other. Closer: };, });, }.
+    try std.testing.expectEqual(Breakdown{ .span = 20, .counted = 6, .blank = 2, .comment = 3, .closer = 3, .nested = 6 }, b);
 }
 
 // Each count is worked out by hand in the comment beside it.

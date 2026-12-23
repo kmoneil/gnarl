@@ -190,27 +190,13 @@ fn ways(tree: *const Ast, node: Node.Index) u32 {
         .bool_and,
         .bool_or,
         => 1,
-        .@"orelse" => @intFromBool(tree.nodeTag(tree.nodeData(node).node_and_node[1]) != .unreachable_literal),
-        .@"catch" => @intFromBool(handles(tree, tree.nodeData(node).node_and_node[1])),
+        .@"orelse", .@"catch" => @intFromBool(children.handles(tree, node)),
         .switch_case_one,
         .switch_case_inline_one,
         .switch_case,
         .switch_case_inline,
         => @intFromBool(!isDefault(tree, node)),
         else => 0,
-    };
-}
-
-/// Whether `handler`, what a `catch` gives in place of its value, does
-/// anything: whether it is neither `unreachable` nor `{}`.
-fn handles(tree: *const Ast, handler: Node.Index) bool {
-    return switch (tree.nodeTag(handler)) {
-        .unreachable_literal => false,
-        .block_two, .block_two_semicolon => {
-            var buffer: [2]Node.Index = undefined;
-            return tree.blockStatements(&buffer, handler).?.len > 0;
-        },
-        else => true,
     };
 }
 

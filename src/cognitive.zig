@@ -389,7 +389,9 @@ const Walk = struct {
     }
 
     fn add(w: *Walk, cost: Cost) Allocator.Error!void {
-        w.total += cost.adds;
+        // Each cost grows with its depth, so a file of a few MB can sum
+        // to more than a u32 holds.
+        w.total +|= cost.adds;
         if (w.sink) |costs| try costs.append(w.arena, cost);
     }
 
@@ -426,13 +428,12 @@ fn mainTokenBefore(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
 
 const Handler = enum { none, value, block, @"switch" };
 
-/// What the handler of the `catch` or `orelse` `node` is. No real handler
-/// is the same set the cyclomatic count leaves out.
+/// What the handler of the `catch` or `orelse` `node` is.
 fn handlerKind(tree: *const Ast, node: Node.Index, handler: Node.Index) Handler {
+    if (!children.handles(tree, node)) return .none;
     return switch (tree.nodeTag(handler)) {
-        .unreachable_literal => .none,
         .@"switch", .switch_comma => .@"switch",
-        .block_two, .block_two_semicolon, .block, .block_semicolon => if (tree.nodeTag(node) == .@"catch" and isEmpty(tree, handler)) .none else .block,
+        .block_two, .block_two_semicolon, .block, .block_semicolon => .block,
         else => .value,
     };
 }
@@ -448,11 +449,6 @@ fn isBlock(tree: *const Ast, node: Node.Index) bool {
         .block_two, .block_two_semicolon, .block, .block_semicolon => true,
         else => false,
     };
-}
-
-fn isEmpty(tree: *const Ast, block: Node.Index) bool {
-    var buffer: [2]Node.Index = undefined;
-    return tree.blockStatements(&buffer, block).?.len == 0;
 }
 
 /// The label of the block `node`, as `blk` is of `blk: {`, if it has one.
@@ -665,6 +661,12 @@ test "a labeled block as a statement or a branch's body costs nothing itself" {
         \\passed 4
         \\
     );
+}
+
+test "a sum past what a u32 holds stays at the most it holds" {
+    var w: Walk = .{ .arena = std.testing.allocator, .tree = undefined, .sink = null, .decided = undefined, .total = std.math.maxInt(u32) - 3 };
+    for (0..2) |_| try w.add(.{ .token = 0, .construct = "if", .adds = 2 });
+    try std.testing.expectEqual(std.math.maxInt(u32), w.total);
 }
 
 test "a jump past a label that is not its own ends what that one names" {

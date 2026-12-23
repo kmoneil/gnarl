@@ -105,8 +105,13 @@ pub fn best(arena: Allocator, tree: *const Ast, function: functions.Function, de
 /// complexity, or of its cyclomatic when it has none. A big function is
 /// rarely brought under by one cut, so the bar is a series of cuts'.
 fn worthIt(sum: regions.Sum, totals: Totals) bool {
-    if (totals.cognitive > 0) return sum.cognitive >= @max(3, (totals.cognitive + 9) / 10);
-    return sum.cyclomatic >= @max(3, (totals.cyclomatic + 9) / 10);
+    if (totals.cognitive > 0) return sum.cognitive >= @max(3, tenth(totals.cognitive));
+    return sum.cyclomatic >= @max(3, tenth(totals.cyclomatic));
+}
+
+/// A tenth of `n`, rounded up.
+fn tenth(n: u32) u32 {
+    return (n -| 1) / 10 + 1;
 }
 
 fn estimate(arena: Allocator, tree: *const Ast, function: functions.Function, span: [2]Ast.TokenIndex, sum: regions.Sum, jumps: []const regions.Jump, totals: Totals) Allocator.Error!Candidate {
@@ -152,6 +157,15 @@ fn blockSpans(arena: Allocator, tree: *const Ast, block: Node.Index, is_body: bo
     const statements = tree.blockStatements(&buffer, block).?;
     for (statements) |s| try out.append(arena, .{ tree.firstToken(s), tree.lastToken(s) });
     if (statements.len >= 2 and !is_body) try out.append(arena, .{ tree.firstToken(statements[0]), tree.lastToken(statements[statements.len - 1]) });
+}
+
+test "worthIt: a tenth, rounded up, of as much as a u32 holds" {
+    const most = std.math.maxInt(u32);
+    const totals: Totals = .{ .cyclomatic = 1, .cognitive = most, .lines = 1 };
+    try std.testing.expect(worthIt(.{ .cognitive = most / 10 + 1 }, totals));
+    try std.testing.expect(!worthIt(.{ .cognitive = most / 10 }, totals));
+    try std.testing.expect(worthIt(.{ .cognitive = 3 }, .{ .cyclomatic = 1, .cognitive = 30, .lines = 1 }));
+    try std.testing.expect(!worthIt(.{ .cognitive = 3 }, .{ .cyclomatic = 1, .cognitive = 31, .lines = 1 }));
 }
 
 test "the prongs of a switch that holds it all are the cuts, best first" {
