@@ -118,9 +118,10 @@ pub const Collected = struct {
 };
 
 pub const File = struct {
-    /// As gnarl prints it.
+    /// As gnarl prints it, relative to the current directory: `../a.zig`
+    /// for one above it.
     path: []const u8,
-    /// As git names it, with `/`, relative to the current directory.
+    /// As git names it, with `/`, relative to the top of the work tree.
     git_path: []const u8,
     status: enum { added, modified, removed },
 };
@@ -156,9 +157,9 @@ test "inWorkTree: yes is `true`, not the exit status alone" {
 }
 
 /// The .zig files the change from `ref` to the work tree touches under
-/// `paths`, sorted, as walk would list them (no hidden or build-output
-/// paths, nothing `excludes` leaves out). Null when git cannot say; why is
-/// said in `said`.
+/// `paths`, or in the whole work tree when there are none, sorted, as walk
+/// would list them (no hidden or build-output paths, nothing `excludes`
+/// leaves out). Null when git cannot say; why is said in `said`.
 pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []const u8, excludes: walk.Excludes, said: *messages.Messages) Error!?[]const File {
     const inside = try git(arena, io, &.{ "git", "rev-parse", "--is-inside-work-tree" }) orelse {
         try said.fail("--diff", "git is not there to ask what changed", .{});
@@ -174,10 +175,15 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
         return null;
     }
 
-    var files: std.ArrayList(File) = .empty;
+    // Both lists are asked for from the top of the work tree, and the
+    // current directory's place in it with them.
+    const place = (try git(arena, io, &.{ "git", "rev-parse", "--show-prefix" })).?;
+    var found: Found = .{ .arena = arena, .prefix = std.mem.trimEnd(u8, place.stdout, "\r\n"), .excludes = excludes.paths };
+    const within: []const []const u8 = if (paths.len > 0) paths else &.{":/"};
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ "git", "diff", "--name-status", "--no-renames", "--relative", "-z", ref, "--" });
-    try argv.appendSlice(arena, paths);
+    // `diff.relative` would have it leave out what is above.
+    try argv.appendSlice(arena, &.{ "git", "-c", "diff.relative=false", "diff", "--name-status", "--no-renames", "-z", ref, "--" });
+    try argv.appendSlice(arena, within);
     const changed = (try git(arena, io, argv.items)).?;
     if (!changed.ok) {
         try said.fail("--diff", "git diff: {s}", .{std.mem.trim(u8, changed.stderr, " \n")});
@@ -187,7 +193,7 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
     while (it.next()) |status| {
         if (status.len == 0) continue;
         const path = it.next() orelse break;
-        try keep(arena, &files, path, excludes.paths, switch (status[0]) {
+        try found.add(path, switch (status[0]) {
             'A' => .added,
             'D' => .removed,
             else => .modified,
@@ -195,16 +201,65 @@ pub fn changedFiles(arena: Allocator, io: Io, ref: []const u8, paths: []const []
     }
 
     argv.clearRetainingCapacity();
-    try argv.appendSlice(arena, &.{ "git", "ls-files", "--others", "--exclude-standard", "-z", "--" });
-    try argv.appendSlice(arena, paths);
+    try argv.appendSlice(arena, &.{ "git", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--" });
+    try argv.appendSlice(arena, within);
     const untracked = (try git(arena, io, argv.items)).?;
     if (untracked.ok) {
         var new = std.mem.splitScalar(u8, untracked.stdout, 0);
-        while (new.next()) |path| if (path.len > 0) try keep(arena, &files, path, excludes.paths, .added);
+        while (new.next()) |path| if (path.len > 0) try found.add(path, .added);
     }
-    try dropGlobbed(arena, &files, paths, excludes.globs);
-    std.mem.sort(File, files.items, {}, byPath);
-    return files.items;
+    try dropGlobbed(arena, &found.files, paths, excludes.globs);
+    std.mem.sort(File, found.files.items, {}, byPath);
+    return found.files.items;
+}
+
+/// The files git names, gathered as gnarl names them.
+const Found = struct {
+    arena: Allocator,
+    /// The current directory from the top of the work tree, as git gives
+    /// it: `a/b/`, or "" at the top.
+    prefix: []const u8,
+    excludes: []const []const u8,
+    files: std.ArrayList(File) = .empty,
+
+    fn add(f: *Found, git_path: []const u8, status: @FieldType(File, "status")) Allocator.Error!void {
+        const up, const below = fromPrefix(f.prefix, git_path);
+        if (!std.mem.endsWith(u8, git_path, ".zig") or walk.skipped(below)) return;
+        var path: std.ArrayList(u8) = .empty;
+        for (0..up) |_| try path.appendSlice(f.arena, "../");
+        try path.appendSlice(f.arena, below);
+        const clean = try std.Io.Dir.path.resolveAlloc(f.arena, &.{path.items});
+        if (walk.excluded(clean, f.excludes)) return;
+        try f.files.append(f.arena, .{ .path = clean, .git_path = git_path, .status = status });
+    }
+};
+
+/// The way from the directory `prefix` to `path`, both from the top of the
+/// work tree: how many directories up, and then what path down.
+fn fromPrefix(prefix: []const u8, path: []const u8) struct { usize, []const u8 } {
+    var shared: usize = 0;
+    for (prefix, 0..) |byte, i| {
+        if (i == path.len or path[i] != byte) break;
+        if (byte == '/') shared = i + 1;
+    }
+    return .{ std.mem.countScalar(u8, prefix[shared..], '/'), path[shared..] };
+}
+
+test "fromPrefix: up to what both are in, and down" {
+    for ([_]struct { []const u8, []const u8, usize, []const u8 }{
+        .{ "", "a/b.zig", 0, "a/b.zig" },
+        .{ "a/", "a/b.zig", 0, "b.zig" },
+        .{ "a/", "top.zig", 1, "top.zig" },
+        .{ "a/b/", "a/c/x.zig", 1, "c/x.zig" },
+        .{ "a/b/", "x/y.zig", 2, "x/y.zig" },
+        // A name that only begins alike.
+        .{ "ab/", "abc.zig", 1, "abc.zig" },
+        .{ "ab/", "a/x.zig", 1, "a/x.zig" },
+    }) |case| {
+        const up, const below = fromPrefix(case[0], case[1]);
+        try std.testing.expectEqual(case[2], up);
+        try std.testing.expectEqualStrings(case[3], below);
+    }
 }
 
 /// Leaves out of `files` what one of `globs` covers below the path among
@@ -243,20 +298,13 @@ test "dropGlobbed: what a glob covers below the path named, not the path named" 
     try std.testing.expectEqual(2, files.items.len);
 }
 
-fn keep(arena: Allocator, files: *std.ArrayList(File), git_path: []const u8, excludes: []const []const u8, status: @FieldType(File, "status")) Allocator.Error!void {
-    if (!std.mem.endsWith(u8, git_path, ".zig") or walk.skipped(git_path)) return;
-    const path = try std.Io.Dir.path.resolveAlloc(arena, &.{git_path});
-    if (walk.excluded(path, excludes)) return;
-    try files.append(arena, .{ .path = path, .git_path = git_path, .status = status });
-}
-
 fn byPath(_: void, a: File, b: File) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
 /// The file at `ref`, as git has it, ready to parse.
 pub fn oldSource(arena: Allocator, io: Io, ref: []const u8, file: File) Error!?[:0]u8 {
-    const shown = try git(arena, io, &.{ "git", "show", try arena.print("{s}:./{s}", .{ ref, file.git_path }) }) orelse return null;
+    const shown = try git(arena, io, &.{ "git", "show", try arena.print("{s}:{s}", .{ ref, file.git_path }) }) orelse return null;
     if (!shown.ok) return null;
     return try arena.dupeSentinel(u8, shown.stdout, 0);
 }
