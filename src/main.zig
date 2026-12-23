@@ -618,12 +618,14 @@ fn runDiff(c: Context, ref: []const u8) !u8 {
     const changed = try nameable(c, diff.File, try diff.changedFiles(c.arena, c.io, ref, c.run.paths, .{ .paths = c.run.excludes, .globs = c.settings.exclude }, c.said) orelse &.{});
     var file_arena: std.heap.ArenaAllocator = .init(c.gpa);
     defer file_arena.deinit();
+    var blobs: diff.Blobs = .{ .io = c.io };
+    defer blobs.stop();
     var collected: diff.Collected = .{};
     var unclassed: std.ArrayList([]const u8) = .empty;
     for (changed) |file| {
         _ = file_arena.reset(.retain_capacity);
-        try diffFile(c, file_arena.allocator(), ref, file, &collected);
-        if (file.status != .removed and c.settings.unclassed(file.path)) try unclassed.append(c.arena, file.path);
+        try diffFile(c, file_arena.allocator(), ref, file, &blobs, &collected);
+        if (!file.removed and c.settings.unclassed(file.path)) try unclassed.append(c.arena, file.path);
     }
     try warnUnclassed(c, unclassed.items);
     const touched = try diff.pairMoves(c.arena, &collected);
@@ -641,17 +643,17 @@ fn runDiff(c: Context, ref: []const u8) !u8 {
 
 /// The functions `file` had at `ref` and has now, compared, appended to
 /// `touched`; nothing when a side cannot be read or parsed, which is said.
-fn diffFile(c: Context, scratch: std.mem.Allocator, ref: []const u8, file: diff.File, touched: *diff.Collected) !void {
+fn diffFile(c: Context, scratch: std.mem.Allocator, ref: []const u8, file: diff.File, blobs: *diff.Blobs, touched: *diff.Collected) !void {
     var before: ?Ast = null;
     defer if (before) |*t| t.deinit(c.gpa);
-    if (file.status != .added) {
-        const source = try diff.oldSource(scratch, c.io, ref, file) orelse
+    if (file.old) |blob| {
+        const source = try blobs.read(scratch, blob) orelse
             return c.said.fail(file.path, "git could not show it as it was at {s}", .{ref});
         before = try c.parse(try c.arena.print("{s}:{s}", .{ ref, file.path }), source) orelse return;
     }
     var after: ?Ast = null;
     defer if (after) |*t| t.deinit(c.gpa);
-    if (file.status != .removed) after = try c.readTree(scratch, file.path) orelse return;
+    if (!file.removed) after = try c.readTree(scratch, file.path) orelse return;
     try diff.compareFile(c.arena, scratch, file.path, if (before) |*t| t else null, if (after) |*t| t else null, c.settings.classOf(file.path), c.settings.classes, touched);
 }
 
@@ -2049,6 +2051,62 @@ test "--diff: the functions a change touched, before and after, worse first" {
     var dot_git = try proj.openDir(io, ".git", .{});
     defer dot_git.close(io);
     try expectRun(dot_git, &.{ "--diff", "HEAD" }, 2, "No function touched since HEAD.\n", "gnarl: --diff: the current directory is not in a git work tree\n");
+}
+
+test "--diff: an empty file, a long one, a submodule, links and a name of two lines" {
+    // Neither the names nor the links are Windows's.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try walk.needGit(arena, io);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
+    const one = "fn f(c: bool) void {}\n";
+    const two = "fn f(c: bool) void {\n    if (c) {}\n}\n";
+    // One larger than what is read of git at a time.
+    const long = "// " ++ @as([9000]u8, @splat('x')) ++ "\n" ++ one;
+    for ([_][2][]const u8{ .{ "a_empty.zig", "" }, .{ "b_long.zig", long }, .{ "d\ntwo.zig", one }, .{ "e_file.zig", "fn e() void {}\n" }, .{ "z_last.zig", "// last\n" ++ one } }) |file| {
+        try proj.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    try proj.symLink(io, "e_file.zig", "l_link.zig", .{});
+    try runGit(arena, proj, &.{ "init", "-q" });
+    try runGit(arena, proj, &.{ "add", "." });
+    try runGit(arena, proj, &.{ "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,m_module.zig" });
+    try commitAll(arena, proj);
+    try runGit(arena, proj, &.{ "update-index", "--add", "--cacheinfo", "160000,2222222222222222222222222222222222222222,m_module.zig" });
+    for ([_][]const u8{ "a_empty.zig", "b_long.zig", "d\ntwo.zig", "z_last.zig" }) |path| try proj.writeFile(io, .{ .sub_path = path, .data = two });
+    // A link that leads elsewhere now, one in place of a file, and a new one.
+    try proj.deleteFile(io, "l_link.zig");
+    try proj.symLink(io, "z_last.zig", "l_link.zig", .{});
+    try proj.deleteFile(io, "e_file.zig");
+    try proj.symLink(io, "z_last.zig", "e_file.zig", .{});
+    try proj.symLink(io, "z_last.zig", "n_link.zig", .{});
+
+    const r = try runGnarl(proj, &.{ "--diff", "HEAD", "--json" });
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    try std.testing.expectEqualStrings("", r.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    const doc = try std.json.parseFromSliceLeaky(struct {
+        functions: []const struct { path: []const u8, change: []const u8 },
+    }, arena, r.stdout, .{ .ignore_unknown_fields = true });
+    var got: std.ArrayList(u8) = .empty;
+    for (doc.functions) |f| try got.print(arena, "{s} {s}\n", .{ f.change, f.path });
+    try std.testing.expectEqualStrings(
+        \\worse b_long.zig
+        \\worse d
+        \\two.zig
+        \\worse z_last.zig
+        \\added a_empty.zig
+        \\removed e_file.zig
+        \\
+    , got.items);
 }
 
 test "--diff: from a directory below the top, the whole work tree with no path, and what is above with .." {
