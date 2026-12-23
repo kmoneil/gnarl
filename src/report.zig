@@ -1,5 +1,5 @@
-//! The report: a row per function, worst first, as a table, as JSON, or as
-//! a Markdown table for a review.
+//! The report: a row per function, worst first, as a table, as a Markdown
+//! table for a review, or as json, xml, csv or tsv for a program.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const baseline = @import("baseline.zig");
 const formats = @import("formats.zig");
+const plural = formats.plural;
 const Code = formats.Code;
 const functions = @import("functions.zig");
 const messages = @import("messages.zig");
@@ -284,13 +285,7 @@ fn writeXml(w: *Writer, rows: []const Row, listed: Listed, c: Context) Writer.Er
             continue;
         }
         try w.writeAll(">\n");
-        for (row.trips) |trip| {
-            try w.writeAll("      <trip");
-            try formats.attr(w, "metric", @tagName(trip.metric));
-            try formats.attr(w, "level", @tagName(trip.level));
-            try formats.attrInt(w, "limit", trip.limit);
-            try w.writeAll("/>\n");
-        }
+        try writeTripsXml(w, row.trips);
         try w.writeAll("    </function>\n");
     }
     try w.writeAll("  </functions>\n</gnarl>\n");
@@ -486,8 +481,15 @@ fn writeSummary(w: *Writer, rows: []const Row, listed: Listed, files: usize, cla
     try w.writeByte('\n');
 }
 
-fn plural(n: usize) []const u8 {
-    return if (n == 1) "" else "s";
+/// The limits a function is over, a `<trip>` each.
+pub fn writeTripsXml(w: *Writer, trips: []const Trip) Writer.Error!void {
+    for (trips) |trip| {
+        try w.writeAll("      <trip");
+        try formats.attr(w, "metric", @tagName(trip.metric));
+        try formats.attr(w, "level", @tagName(trip.level));
+        try formats.attrInt(w, "limit", trip.limit);
+        try w.writeAll("/>\n");
+    }
 }
 
 /// `Thresholds for normal code (warning, critical): cyclomatic 10, 15;

@@ -80,6 +80,7 @@ fn print(message: Message) void {
     var buffer: [256]u8 = undefined;
     const locked = std.debug.lockStderr(&buffer);
     defer std.debug.unlockStderr();
+    // With stderr gone there is nowhere to say so.
     format(&locked.file_writer.interface, message) catch {};
 }
 

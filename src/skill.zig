@@ -40,6 +40,7 @@ const topic_mark = ": gnarl skill ";
 
 /// Where the topics start: the first `## ` heading that names one.
 const topics_start = blk: {
+    // The guide is some 25,000 bytes, most of them looked at here.
     @setEvalBranchQuota(1_000_000);
     var at: usize = body_start;
     while (std.mem.findPos(u8, text, at, "\n## ")) |start| : (at = start + 1) {

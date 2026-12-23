@@ -51,6 +51,11 @@ fn attrByte(w: *Writer, c: u8) Writer.Error!void {
     }
 }
 
+/// What a count of `n` puts after the noun it counts.
+pub fn plural(n: usize) []const u8 {
+    return if (n == 1) "" else "s";
+}
+
 pub fn attrInt(w: *Writer, name: []const u8, value: anytype) Writer.Error!void {
     try w.print(" {s}=\"{d}\"", .{ name, value });
 }

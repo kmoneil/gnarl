@@ -28,7 +28,6 @@ const regions = @import("regions.zig");
 pub const Candidate = struct {
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,
-    sum: regions.Sum,
     extracted: regions.Extracted,
     /// How many names it would give back.
     gives: u32,
@@ -118,7 +117,6 @@ fn estimate(arena: Allocator, tree: *const Ast, function: functions.Function, sp
     var c: Candidate = .{
         .first = span[0],
         .last = span[1],
-        .sum = sum,
         .extracted = .of(sum, .{ .cyclomatic = totals.cyclomatic, .cognitive = totals.cognitive, .lines = totals.lines }),
         .gives = 0,
         .leaving = 0,

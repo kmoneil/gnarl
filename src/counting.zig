@@ -11,7 +11,7 @@ const Version = std.SemanticVersion;
 pub const changes = [_]Version{
     // The first release.
     .{ .major = 0, .minor = 1, .patch = 0 },
-    // A function's return type is no part of its numbers.
+    // The container a function returns is no part of its numbers.
     .{ .major = 0, .minor = 4, .patch = 0 },
     // A flat dispatch is held to no cyclomatic limit.
     .{ .major = 0, .minor = 5, .patch = 0 },

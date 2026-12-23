@@ -14,6 +14,8 @@ const decimal = @import("decimal.zig");
 const diff = @import("diff.zig");
 const explain = @import("explain.zig");
 const fan = @import("fan.zig");
+const formats = @import("formats.zig");
+const plural = formats.plural;
 const measure = @import("measure.zig");
 const messages = @import("messages.zig");
 const report = @import("report.zig");
@@ -639,10 +641,6 @@ fn sayBaselineNotes(c: Context, path: []const u8, r: baseline.Ratchet) !void {
     if (r.gone > 0) try c.said.add(.{ .level = .note, .path = path, .text = try c.arena.print("{d} baselined function{s} {s} gone (renamed, moved or deleted); gnarl --update-baseline drops {s}", .{
         r.gone, plural(r.gone), if (r.gone == 1) "is" else "are", if (r.gone == 1) "it" else "them",
     }) });
-}
-
-fn plural(n: usize) []const u8 {
-    return if (n == 1) "" else "s";
 }
 
 /// `--diff ref`: each function the change touched, before and after. With
@@ -1739,8 +1737,7 @@ test "a directory that cannot be entered is named, once, and the rest is read" {
     }
 }
 
-/// A function of `ifs` ifs, cyclomatic ifs + 1, named `name`.
-/// A function of `ifs` ifs in a row, and an errdefer, which costs
+/// A function named `name` of `ifs` ifs in a row, cyclomatic one more, and an errdefer, which costs
 /// cognitive 1 and cyclomatic nothing: so its cognitive keeps up with its
 /// cyclomatic, and it is no flat dispatch.
 fn branchy(arena: std.mem.Allocator, name: []const u8, ifs: usize) ![]const u8 {
@@ -3011,7 +3008,6 @@ test "--json says what stderr says: a file that does not parse, a missing path" 
 
 test "--format csv and tsv: a header, then a row per function listed" {
     const io = std.testing.io;
-    const formats = @import("formats.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3032,7 +3028,6 @@ test "--format csv and tsv: a header, then a row per function listed" {
 
 test "bytes that are not UTF-8: every format's document is whole, and shows each as ?" {
     const io = std.testing.io;
-    const formats = @import("formats.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3283,7 +3278,6 @@ test "the skill names every flag gnarl takes, and no other" {
     try std.testing.expect(in_usage.count() >= 12);
 }
 
-/// Every `--flag` in `text`.
 /// `text` without the lines that hold `needle`.
 fn linesWithout(arena: std.mem.Allocator, text: []const u8, needle: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -3295,6 +3289,7 @@ fn linesWithout(arena: std.mem.Allocator, text: []const u8, needle: []const u8) 
     return out.items;
 }
 
+/// Every `--flag` in `text`.
 fn flags(arena: std.mem.Allocator, text: []const u8) !std.array_hash_map.String(void) {
     var out: std.array_hash_map.String(void) = .empty;
     var i: usize = 0;

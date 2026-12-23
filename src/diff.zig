@@ -26,6 +26,7 @@ const Writer = Io.Writer;
 const baseline = @import("baseline.zig");
 const children = @import("children.zig");
 const formats = @import("formats.zig");
+const plural = formats.plural;
 const Code = formats.Code;
 const functions = @import("functions.zig");
 const measure = @import("measure.zig");
@@ -704,9 +705,6 @@ fn listedBefore(_: void, a: Touched, b: Touched) bool {
     };
 }
 
-/// What to do next, after a diff's counts: the --explain for the worst of
-/// those that got worse, or with none, of the mixed; or that nothing got
-/// worse. `touched` is sorted, so the first is that worst.
 /// How many of `touched`, as they are now, are over a critical limit. A
 /// function that only moved is not counted: its numbers are what they
 /// were.
@@ -729,6 +727,9 @@ fn writeCritical(w: *Writer, n: usize) Writer.Error!void {
     try w.print("{d} of them {s} over a critical limit now.", .{ n, if (n == 1) "is" else "are" });
 }
 
+/// What to do next, after a diff's counts: the --explain for the worst of
+/// those that got worse, or with none, of the mixed; or that nothing got
+/// worse. `touched` is sorted, so the first is that worst.
 fn writeNext(w: *Writer, touched: []const Touched, n: Counts) Writer.Error!void {
     const first = touched[0];
     if (n.worse > 0) {
@@ -778,7 +779,7 @@ comptime {
 
 /// A metric's cell: `12 -> 16!!` when it moved, the one number when it
 /// did not or the function is added or removed, marked as the report marks
-/// it.
+/// it. `buffer` holds two u32s, an arrow and a mark, 33 bytes at most.
 fn cell(buffer: []u8, t: Touched, metric: Metric) []const u8 {
     var w: Writer = .fixed(buffer);
     const mark = if (metric == .cyclomatic and t.dispatch) " dispatch" else for (t.trips) |trip| {
@@ -874,10 +875,6 @@ fn writeTable(w: *Writer, touched: []const Touched, c: Context, kind: enum { tex
     try w.writeByte('\n');
 }
 
-fn plural(n: usize) []const u8 {
-    return if (n == 1) "" else "s";
-}
-
 fn writeJson(w: *Writer, touched: []const Touched, c: Context) Writer.Error!void {
     try w.print("{{\"schema\":{d},\"gnarl\":", .{report.schema});
     try std.json.Stringify.value(c.version, .{}, w);
@@ -928,13 +925,7 @@ fn writeXml(w: *Writer, touched: []const Touched, c: Context) Writer.Error!void 
                 try w.writeAll("/>\n");
             }
         }
-        for (t.trips) |trip| {
-            try w.writeAll("      <trip");
-            try formats.attr(w, "metric", @tagName(trip.metric));
-            try formats.attr(w, "level", @tagName(trip.level));
-            try formats.attrInt(w, "limit", trip.limit);
-            try w.writeAll("/>\n");
-        }
+        try report.writeTripsXml(w, t.trips);
         if (t.from) |f| {
             try w.writeAll("      <from");
             try formats.attr(w, "path", f.path);

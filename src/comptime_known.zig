@@ -187,7 +187,7 @@ fn decisionsOf(file: *File, f: functions.Function) Allocator.Error!Decided {
 }
 
 /// Whether `function` is a `fn` whose return type is `type`.
-pub fn returnsType(tree: *const Ast, function: Node.Index) bool {
+fn returnsType(tree: *const Ast, function: Node.Index) bool {
     if (tree.nodeTag(function) != .fn_decl) return false;
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
@@ -297,7 +297,7 @@ fn continuedTo(tree: *const Ast, full: Ast.full.Switch) bool {
 }
 
 /// Whether `node` is a call of `@compileError`, or a block of nothing else.
-pub fn onlyCompileError(tree: *const Ast, node: Node.Index) bool {
+fn onlyCompileError(tree: *const Ast, node: Node.Index) bool {
     switch (tree.nodeTag(node)) {
         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
             return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@compileError");
@@ -499,7 +499,7 @@ const Known = struct {
         return .value;
     }
 
-    /// What is read through `of` by the name `name`.
+    /// What is read through `through` by the name `name`.
     fn field(k: *Known, through: Kind, name: Ast.TokenIndex, depth: u32) Allocator.Error!Kind {
         return switch (through) {
             .runtime, .namespace, .pointer => .runtime,

@@ -379,21 +379,6 @@ pub const Search = struct {
         return .{ .selectors = selectors, .texts = texts, .found = found };
     }
 
-    /// The files the `path:line` selectors name.
-    pub fn paths(s: Search, arena: Allocator) Allocator.Error![]const []const u8 {
-        var out: std.ArrayList([]const u8) = .empty;
-        for (s.selectors) |selector| switch (selector) {
-            .at => |at| try out.append(arena, at.path),
-            .name => {},
-        };
-        return out.items;
-    }
-
-    pub fn hasNames(s: Search) bool {
-        for (s.selectors) |selector| if (selector == .name) return true;
-        return false;
-    }
-
     /// Explains each function in `tree`, read from `path`, that a selector
     /// names. `class` is the file's; each function is held to its own, as
     /// `Class.forFunction` gives it.
@@ -662,13 +647,7 @@ fn writeXml(w: *Writer, explanations: []const Explanation, c: Context) Writer.Er
         try formats.attr(w, "class", @tagName(e.class));
         try formats.attrBool(w, "dispatch", e.dispatch);
         try w.writeAll(">\n");
-        for (e.trips) |trip| {
-            try w.writeAll("      <trip");
-            try formats.attr(w, "metric", @tagName(trip.metric));
-            try formats.attr(w, "level", @tagName(trip.level));
-            try formats.attrInt(w, "limit", trip.limit);
-            try w.writeAll("/>\n");
-        }
+        try report.writeTripsXml(w, e.trips);
         if (e.test_code) |t| try writeTestCodeXml(w, t);
         try w.print("      <cyclomatic value=\"{d}\">\n", .{e.cyclomatic.value});
         for (e.cyclomatic.branches) |b| {
@@ -782,8 +761,6 @@ fn putNesting(row: Item, e: Explanation) Writer.Error!void {
     for (e.nesting.decided) |d| try row.putAt("nesting", d.construct, d.line, d.column, 0, d.why);
 }
 
-/// A region's rows, a metric each, `at` its lines and `why` its first
-/// line; and a range's.
 /// The tally's rows: each construct counted, 1, at its place; `returns a
 /// type` when it does; and each unknown, 0, said in `why`.
 fn putTally(row: Item, e: Explanation) Writer.Error!void {
@@ -840,6 +817,8 @@ fn writeTallyMarkdown(w: *Writer, e: Explanation) Writer.Error!void {
     for (t.unknown) |u| try w.print("\nUnknown from the source: {s}.\n", .{u});
 }
 
+/// A region's rows, a metric each, `at` its lines and `why` its first
+/// line; and a range's.
 fn putRegions(row: Item, e: Explanation) Writer.Error!void {
     var buffer: [24]u8 = undefined;
     for (e.regions) |r| {
@@ -986,7 +965,8 @@ const RegionRows = struct {
     }
 };
 
-/// A region's lines, as `12` or `12-30`.
+/// A region's lines, as `12` or `12-30`. `buffer` holds two u32s and what
+/// is between them, 21 bytes, as every buffer of 24 here does.
 fn lineSpan(buffer: []u8, r: Region) []const u8 {
     if (r.first_line == r.last_line) return std.mem.print(buffer, "{d}", .{r.first_line}) catch unreachable;
     return std.mem.print(buffer, "{d}-{d}", .{ r.first_line, r.last_line }) catch unreachable;
