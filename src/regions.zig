@@ -266,6 +266,16 @@ fn flat(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayLis
     try out.appendSlice(arena, tree.blockStatements(&buffer, node).?);
 }
 
+/// What `node` runs or not, as it is written: an `if`'s branches, a loop's
+/// body and its `else`, a prong's body.
+pub fn bodies(tree: *const Ast, node: Node.Index) [2]?Node.Index {
+    if (tree.fullIf(node)) |full| return .{ full.ast.then_expr, full.ast.else_expr.unwrap() };
+    if (tree.fullSwitchCase(node)) |prong| return .{ prong.ast.target_expr, null };
+    if (tree.fullWhile(node) == null and tree.fullFor(node) == null) return .{ null, null };
+    const body, const otherwise = loopBodies(tree, node);
+    return .{ body, otherwise };
+}
+
 fn loopBodies(tree: *const Ast, loop: Node.Index) struct { Node.Index, ?Node.Index } {
     if (tree.fullWhile(loop)) |w| return .{ w.ast.then_expr, w.ast.else_expr.unwrap() };
     const f = tree.fullFor(loop).?;
@@ -287,7 +297,7 @@ fn core(tree: *const Ast, node: Node.Index) Node.Index {
     }
 }
 
-fn isBlock(tree: *const Ast, node: Node.Index) bool {
+pub fn isBlock(tree: *const Ast, node: Node.Index) bool {
     return switch (tree.nodeTag(node)) {
         .block_two, .block_two_semicolon, .block, .block_semicolon => true,
         else => false,
