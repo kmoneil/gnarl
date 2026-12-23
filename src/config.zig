@@ -150,6 +150,11 @@ pub fn parse(
 /// `list` of the file.
 fn checkGlobs(gpa: Allocator, arena: Allocator, source: [:0]const u8, list: []const u8, globs: []const []const u8, problem: *Problem) error{ OutOfMemory, Invalid }!void {
     for (globs, 0..) |pattern, i| {
+        if (pattern.len > glob.max_len) {
+            problem.* = try placeOf(gpa, source, list, i);
+            problem.message = try arena.print(".{s}: a glob of {d} bytes: at most {d} are read", .{ list, pattern.len, glob.max_len });
+            return error.Invalid;
+        }
         const clean = try glob.cleaned(arena, pattern) orelse continue;
         // What is in a directory excluded is excluded with it; a class is
         // given to files.
@@ -284,6 +289,20 @@ test "a glob no path could match is an error that says where, and what to write"
         try std.testing.expectEqual(case[1], problem.line);
         try std.testing.expectEqual(case[2], problem.column);
     }
+}
+
+test "a glob longer than match reads is an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    var problem: Problem = undefined;
+    const most = @as([glob.max_len]u8, @splat('*'));
+    const fits = try parse(std.testing.allocator, arena, ".{ .cold = .{\"" ++ most ++ "\"} }", &diagnostics, &problem);
+    try std.testing.expectEqual(.cold, fits.classOf("src/a.zig"));
+    try std.testing.expectError(error.Invalid, parse(std.testing.allocator, arena, ".{ .cold = .{\"" ++ most ++ "*\"} }", &diagnostics, &problem));
+    try std.testing.expectEqualStrings(".cold: a glob of 4097 bytes: at most 4096 are read", problem.message);
+    try std.testing.expectEqual(14, problem.column);
 }
 
 test "a metric named under a class replaces both its limits; the rest keep the defaults" {
