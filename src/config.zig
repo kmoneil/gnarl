@@ -15,7 +15,8 @@
 //!     }
 //!
 //! Every field may be left out. The globs (see glob.zig) are matched
-//! against paths as gnarl prints them, relative to the current directory.
+//! against paths as gnarl prints them, relative to the current directory;
+//! one written as no path is, as `src/` or `./src`, is an error.
 //! A path both a hot and a cold glob match is hot; one a `.normal` glob
 //! matches, and no hot or cold one, is normal; one no glob matches is
 //! normal too. With a `.normal` list, even `.{}`, every file is to be
@@ -32,6 +33,7 @@
 //! other run.
 
 const std = @import("std");
+const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 
 const counting = @import("counting.zig");
@@ -109,8 +111,9 @@ const Overrides = struct {
     params_weighted: ?Limit = null,
 };
 
-/// Why a file that parses cannot be used.
-pub const Problem = struct { message: []const u8 };
+/// Why a file that parses cannot be used, and where in it, both from 1,
+/// when it is one place.
+pub const Problem = struct { message: []const u8, line: ?u32 = null, column: ?u32 = null };
 
 /// Reads `source`. On `error.ParseZon`, `diagnostics` says what is wrong
 /// where; on `error.Invalid`, `problem` does. Allocated with `arena`.
@@ -123,6 +126,9 @@ pub fn parse(
 ) error{ OutOfMemory, ParseZon, Invalid }!Config {
     const file = try std.zon.parse.fromSlice(File, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = diagnostics });
     var config: Config = .{ .hot = file.hot, .normal = file.normal, .cold = file.cold, .exclude = file.exclude };
+    problem.* = .{ .message = "" };
+    inline for (.{ "hot", "cold", "exclude" }) |list| try checkGlobs(gpa, arena, source, list, @field(file, list), problem);
+    try checkGlobs(gpa, arena, source, "normal", file.normal orelse &.{}, problem);
     config.gnarl = try release(arena, file.gnarl, problem);
     inline for (comptime std.enums.values(Class)) |class| {
         const overrides = @field(file.thresholds, @tagName(class));
@@ -138,6 +144,39 @@ pub fn parse(
         }
     }
     return config;
+}
+
+/// Sees that a path could be written as each of `globs` is, the list
+/// `list` of the file.
+fn checkGlobs(gpa: Allocator, arena: Allocator, source: [:0]const u8, list: []const u8, globs: []const []const u8, problem: *Problem) error{ OutOfMemory, Invalid }!void {
+    for (globs, 0..) |pattern, i| {
+        const clean = try glob.cleaned(arena, pattern) orelse continue;
+        // What is in a directory excluded is excluded with it; a class is
+        // given to files.
+        const directory = std.mem.endsWith(u8, pattern, "/") and !std.mem.eql(u8, list, "exclude");
+        const instead = if (clean.len == 0) "**" else if (directory) try std.mem.concat(arena, u8, &.{ clean, "/**" }) else clean;
+        problem.* = try placeOf(gpa, source, list, i);
+        problem.message = try arena.print(".{s}: no path is written as \"{s}\" is, so it matches none: write \"{s}\"", .{ list, pattern, instead });
+        return error.Invalid;
+    }
+}
+
+/// Where the string `index` of the list `field` is in `source`, which has
+/// it; with no place if it cannot be found again, and no message.
+fn placeOf(gpa: Allocator, source: [:0]const u8, field: []const u8, index: usize) Allocator.Error!Problem {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zon });
+    defer tree.deinit(gpa);
+    var fields_buffer: [2]Ast.Node.Index = undefined;
+    var items_buffer: [2]Ast.Node.Index = undefined;
+    const file = tree.fullStructInit(&fields_buffer, tree.nodeData(.root).node) orelse return .{ .message = "" };
+    for (file.ast.fields) |value| {
+        // `.hot = .{`: the name is two tokens before what it is given.
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.firstToken(value) - 2), field)) continue;
+        const list = tree.fullArrayInit(&items_buffer, value) orelse continue;
+        const at = tree.tokenLocation(0, tree.firstToken(list.ast.elements[index]));
+        return .{ .message = "", .line = @intCast(at.line + 1), .column = @intCast(at.column + 1) };
+    }
+    return .{ .message = "" };
 }
 
 /// `.gnarl`'s text as a release, or null for none: a whole version, with
@@ -225,6 +264,26 @@ test "exclude: globs, read as written" {
     const config = try parse(std.testing.allocator, arena_state.allocator(), ".{ .exclude = .{ \"test/golden\", \"**/*_gen.zig\" } }", &diagnostics, &problem);
     try std.testing.expectEqual(2, config.exclude.len);
     try std.testing.expectEqualStrings("**/*_gen.zig", config.exclude[1]);
+}
+
+test "a glob no path could match is an error that says where, and what to write" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { [:0]const u8, u32, u32, []const u8 }{
+        .{ ".{ .exclude = .{\"proj/sub/\"} }", 1, 17, ".exclude: no path is written as \"proj/sub/\" is, so it matches none: write \"proj/sub\"" },
+        .{ ".{ .exclude = .{\"./proj/sub\"} }", 1, 17, ".exclude: no path is written as \"./proj/sub\" is, so it matches none: write \"proj/sub\"" },
+        .{ ".{ .hot = .{ \"src/a.zig\", \"proj/sub/\" } }", 1, 27, ".hot: no path is written as \"proj/sub/\" is, so it matches none: write \"proj/sub/**\"" },
+        .{ ".{\n    .hot = .{\"a.zig\"},\n    .cold = .{\n        \"b.zig\",\n        \"c.zig\",\n        \"./proj/**\",\n    },\n}", 6, 9, ".cold: no path is written as \"./proj/**\" is, so it matches none: write \"proj/**\"" },
+        .{ ".{ .normal = .{\"\"} }", 1, 16, ".normal: no path is written as \"\" is, so it matches none: write \"**\"" },
+    }) |case| {
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        var problem: Problem = undefined;
+        try std.testing.expectError(error.Invalid, parse(std.testing.allocator, arena, case[0], &diagnostics, &problem));
+        try std.testing.expectEqualStrings(case[3], problem.message);
+        try std.testing.expectEqual(case[1], problem.line);
+        try std.testing.expectEqual(case[2], problem.column);
+    }
 }
 
 test "a metric named under a class replaces both its limits; the rest keep the defaults" {

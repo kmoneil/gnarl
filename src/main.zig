@@ -982,7 +982,7 @@ fn loadConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, dir: Io.
             return null;
         },
         error.Invalid => {
-            try said.fail(path, "{s}", .{problem.message});
+            try said.add(.{ .level = .@"error", .path = path, .line = problem.line, .column = problem.column, .text = problem.message });
             return null;
         },
     };
@@ -2667,6 +2667,8 @@ test "a configuration that cannot be used is an error, and nothing is measured" 
 
     try expectRun(tmp.dir, &.{ "--config", "nope.zon", "." }, 2, "", "gnarl: nope.zon: FileNotFound\n");
     try expectRun(tmp.dir, &.{ "--config=limits.zon", "." }, 2, "", "gnarl: limits.zon: thresholds.hot.lines: the warning limit, 9, is not below the critical one, 9\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "slash.zon", .data = ".{\n    .hot = .{\"src/\"},\n}\n" });
+    try expectRun(tmp.dir, &.{ "--config", "slash.zon", "." }, 2, "", "gnarl: slash.zon:2:14: .hot: no path is written as \"src/\" is, so it matches none: write \"src/**\"\n");
     try expectRun(tmp.dir, &.{ "--config", "typo.zon", "." }, 2, "",
         \\gnarl: typo.zon:1:5: unexpected field 'hott'
         \\gnarl: typo.zon:1:5: note: supported: 'gnarl', 'hot', 'normal', 'cold', 'exclude', 'thresholds'

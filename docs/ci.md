@@ -69,6 +69,9 @@ only where cognitive is high too.
 - `.exclude` leaves out what a glob matches, or what is inside it, as
   what git ignores is: not read under a directory named, read when named
   outright.
+- A glob is written as gnarl prints a path: `src/**` for what is in a
+  directory, not `src/` or `./src/**`. One that no path could match is an
+  error that says what to write.
 
 ## Freezing the debt you have
 
