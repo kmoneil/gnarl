@@ -42,6 +42,9 @@ pub const Function = struct {
     /// The names that container gives `@This()`, as `const Self =
     /// @This();` does: one list for all its functions.
     this_names: []const Ast.TokenIndex,
+    /// The function that container is what a `return` in gives back, as
+    /// the struct of `fn List(comptime T: type) type` is.
+    container_maker: ?Node.Index,
     /// What it is declared in, `container` or a function in that, and
     /// what that is in, up to the file.
     around: *const Around,
@@ -72,10 +75,14 @@ const Item = struct {
     container: Node.Index,
     container_name: ?Ast.TokenIndex,
     this_names: []const Ast.TokenIndex,
+    /// The function that returns that container.
+    container_maker: ?Node.Index,
     around: *const Around,
     /// The name the `const` or `var` it is part of gives it, if it is one's
     /// type or value.
     given_name: ?Ast.TokenIndex,
+    /// The function that returns it, if it is what a `return` gives back.
+    returned_by: ?Node.Index,
 };
 
 /// Every function and test block in `tree`, in source order. Allocated with
@@ -98,7 +105,9 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
         .container = .root,
         .container_name = null,
         .this_names = try thisNames(arena, tree, tree.rootDecls()),
+        .container_maker = null,
         .given_name = null,
+        .returned_by = null,
     });
     while (stack.pop()) |item| {
         var scope = item.scope;
@@ -115,12 +124,14 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
                 .container = item.container,
                 .container_name = item.container_name,
                 .this_names = item.this_names,
+                .container_maker = item.container_maker,
                 .around = item.around,
             });
         }
         var next = item;
         next.scope = scope;
         next.given_name = null;
+        next.returned_by = returner(tree, item);
         const holds = children.isContainer(tree.nodeTag(item.node));
         if (holds or kindOf(tree, item.node) != null) {
             const inner = try arena.create(Around);
@@ -132,6 +143,7 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
             next.container = item.node;
             next.container_name = item.given_name;
             next.this_names = try thisNames(arena, tree, tree.fullContainerDecl(&buffer, item.node).?.ast.members);
+            next.container_maker = item.returned_by;
         }
         if (tree.fullVarDecl(item.node) != null) next.given_name = nameToken(tree, item.node);
         kids.clearRetainingCapacity();
@@ -145,6 +157,25 @@ pub fn list(arena: Allocator, tree: *const Ast) Allocator.Error![]Function {
     std.mem.sort(Function, found.items, {}, before);
     locate(tree, found.items);
     return found.items;
+}
+
+/// The function that returns what is directly in `item`: the one a `return`
+/// is in, or the one that returns `item` where that is a choice of values.
+fn returner(tree: *const Ast, item: Item) ?Node.Index {
+    return switch (tree.nodeTag(item.node)) {
+        .@"return" => item.around.node,
+        .grouped_expression,
+        .if_simple,
+        .@"if",
+        .@"switch",
+        .switch_comma,
+        .switch_case_one,
+        .switch_case_inline_one,
+        .switch_case,
+        .switch_case_inline,
+        => item.returned_by,
+        else => null,
+    };
 }
 
 /// The names `members`, a container's, give `@This()`.

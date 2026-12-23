@@ -3,7 +3,8 @@
 //!
 //! The count leaves out what is context rather than input: a leading self
 //! (a first parameter whose type, past any `*` or `?`, is `@This()`, the
-//! container's own name, or a name the container gives `@This()`), and an
+//! container's own name, a name the container gives `@This()`, or the call
+//! that makes the container, as `List(T)` in what `List` returns), and an
 //! `Allocator` or `Io` wherever it stands. The weighted count is the same
 //! with a `type` parameter and an `anytype` counted twice: each is a
 //! contract the caller must meet that the signature does not spell out.
@@ -101,7 +102,7 @@ fn text(tree: *const Ast, node: Node.Index) []const u8 {
 /// `[*]`, is a list of them: input, not the one the function is of.
 fn isSelf(tree: *const Ast, type_expr: Node.Index, function: functions.Function) bool {
     const base = pastPointers(tree, type_expr) orelse return false;
-    if (functions.isThis(tree, base)) return true;
+    if (functions.isThis(tree, base) or isMakersCall(tree, base, function)) return true;
     if (tree.nodeTag(base) != .identifier) return false;
     const name = tree.tokenSlice(tree.nodeMainToken(base));
     if (function.container_name) |token| {
@@ -109,6 +110,33 @@ fn isSelf(tree: *const Ast, type_expr: Node.Index, function: functions.Function)
     }
     for (function.this_names) |token| if (std.mem.eql(u8, name, tree.tokenSlice(token))) return true;
     return false;
+}
+
+/// Whether `node` is the call that makes the container `function` is in:
+/// `List(T)` in the struct that `fn List(comptime T: type) type` returns.
+/// One set of arguments gives one type, so it is that container only when
+/// each argument is the function's own parameter, in its place: `List(u8)`
+/// there is another.
+fn isMakersCall(tree: *const Ast, node: Node.Index, function: functions.Function) bool {
+    const maker = function.container_maker orelse return false;
+    var call_buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&call_buffer, node) orelse return false;
+    var proto_buffer: [1]Node.Index = undefined;
+    const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(maker).node_and_node[0]).?;
+    if (!isNamed(tree, call.ast.fn_expr, proto.name_token)) return false;
+    var params = proto.iterate(tree);
+    for (call.ast.params) |argument| {
+        const param = params.next() orelse return false;
+        if (!isNamed(tree, argument, param.name_token)) return false;
+    }
+    return params.next() == null;
+}
+
+/// Whether `node` is the name at `token`, and nothing more.
+fn isNamed(tree: *const Ast, node: Node.Index, token: ?Ast.TokenIndex) bool {
+    const name = token orelse return false;
+    return tree.nodeTag(node) == .identifier and
+        std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), tree.tokenSlice(name));
 }
 
 /// What `type_expr` is past any `*` and `?`, or null when one of them is a
@@ -265,6 +293,115 @@ test "a slice of the container, or a pointer to many, is a parameter: a list, no
         \\S.ofPointers 1 1
         \\S.toSlice 1 1
         \\S.maybe 1 1
+        \\
+    );
+}
+
+test "the call that makes the container is self in it, and any other call is a parameter" {
+    try expectCounts(
+        \\fn List(comptime T: type, comptime n: usize) type {
+        \\    const Hidden = struct {
+        \\        fn hidden(l: *List(T, n)) void {}
+        \\    };
+        \\    return struct {
+        \\        fn value(l: List(T, n)) void {}
+        \\        fn pointer(l: *const List(T, n), x: u8) void {}
+        \\        fn optional(l: ?*List(T, n)) void {}
+        \\        fn second(x: u8, l: *List(T, n)) void {}
+        \\        fn slice(all: []const List(T, n)) void {}
+        \\        fn another(l: *List(u8, n)) void {}
+        \\        fn swapped(l: *List(n, T)) void {}
+        \\        fn fewer(l: *List(T)) void {}
+        \\        fn more(l: *List(T, n, n)) void {}
+        \\        fn other(l: *Map(T, n)) void {}
+        \\        fn uncalled(l: *List) void {}
+        \\        fn elsewhere(l: *lists.List(T, n)) void {}
+        \\        const Iterator = struct {
+        \\            fn next(l: *List(T, n)) void {}
+        \\        };
+        \\    };
+        \\}
+        \\fn free(l: *List(u8, 4)) void {}
+    ,
+        // T weighs 2. The container is what the function returns, so what
+        // else is declared in either is another; the first three are self.
+        \\List 2 3
+        \\List.Hidden.hidden 1 1
+        \\List.value 0 0
+        \\List.pointer 1 1
+        \\List.optional 0 0
+        \\List.second 2 2
+        \\List.slice 1 1
+        \\List.another 1 1
+        \\List.swapped 1 1
+        \\List.fewer 1 1
+        \\List.more 1 1
+        \\List.other 1 1
+        \\List.uncalled 1 1
+        \\List.elsewhere 1 1
+        \\List.Iterator.next 1 1
+        \\free 1 1
+        \\
+    );
+}
+
+test "a container is a function's own whichever return of it gives it back" {
+    try expectCounts(
+        \\fn Either(comptime a: bool) type {
+        \\    if (!a) return struct {
+        \\        fn early(e: Either(a)) void {}
+        \\    };
+        \\    return if (a) struct {
+        \\        fn then(e: Either(a)) void {}
+        \\    } else (struct {
+        \\        fn grouped(e: Either(a)) void {}
+        \\    });
+        \\}
+        \\fn Sized(comptime n: u8) type {
+        \\    return switch (n) {
+        \\        0 => struct {
+        \\            fn none(s: *Sized(n)) void {}
+        \\        },
+        \\        1, 2 => struct {
+        \\            fn few(s: *Sized(n)) void {}
+        \\        },
+        \\        inline 3 => |_| struct {
+        \\            fn three(s: *Sized(n)) void {}
+        \\        },
+        \\        inline 4, 5 => |_| struct {
+        \\            fn more(s: *Sized(n)) void {}
+        \\        },
+        \\        else => wrap(struct {
+        \\            fn wrapped(s: *Sized(n)) void {}
+        \\        }),
+        \\    };
+        \\}
+        \\fn Only() type {
+        \\    return struct {
+        \\        fn m(o: *Only()) void {}
+        \\    };
+        \\}
+        \\fn Line(comptime a: bool) type {
+        \\    if (a) return if (a) struct { fn alone(l: Line(a)) void {} };
+        \\    return switch (a) { else => struct { fn line(l: Line(a)) void {} } };
+        \\}
+    ,
+        // What is handed to a call is not what is returned.
+        \\Either 1 1
+        \\Either.early 0 0
+        \\Either.then 0 0
+        \\Either.grouped 0 0
+        \\Sized 1 1
+        \\Sized.none 0 0
+        \\Sized.few 0 0
+        \\Sized.three 0 0
+        \\Sized.more 0 0
+        \\Sized.wrapped 1 1
+        \\Only 0 0
+        \\Only.m 0 0
+        \\Line 1 1
+        \\Line.alone 0 0
+        \\Line.line 0 0
         \\
     );
 }

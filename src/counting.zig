@@ -24,8 +24,9 @@ pub const changes = [_]Version{
     .{ .major = 0, .minor = 11, .patch = 0 },
     // An enum's integer is known at compile time by either of its names; a
     // capture of a switch continued to is not, nor an extern const. A first
-    // parameter that is a slice of the container is no self. A labeled
-    // block that is what a defer does is no value.
+    // parameter that is a slice of the container is no self, and one that is
+    // the call that makes the container is. A labeled block that is what a
+    // defer does is no value.
     .{ .major = 0, .minor = 13, .patch = 0 },
 };
 
@@ -37,7 +38,7 @@ pub const changes = [_]Version{
 pub const golden: Golden = .{
     .release = .{ .major = 0, .minor = 13, .patch = 0 },
     .fixtures = "11c99da8d8bd2ed0",
-    .tables = "7350f40ee0e6e8ab",
+    .tables = "94226050f637f36a",
 };
 
 pub const Golden = struct {
