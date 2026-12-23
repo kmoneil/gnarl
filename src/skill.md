@@ -133,9 +133,9 @@ Tests are measured like functions, with `kind` `test`.
 when `--check` found what does; 2 on a usage error, a configuration or
 baseline that cannot be used or written (or, under `--check`, a `.gnarl`
 that counts otherwise than this gnarl), a path that cannot be read or holds
-no .zig file, a file that does not parse, or a `--function` or
-`--explain` that names no function (or, for `--explain`, more than
-one). gnarl still reports what it could read.
+no .zig file, a file that does not parse, a `--function` or `--explain`
+that names no function (or, for `--explain`, more than one), or output
+that cannot be written. gnarl still reports what it could read.
 
 ## What catches agents out
 

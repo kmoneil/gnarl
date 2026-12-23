@@ -149,31 +149,42 @@ const usage = synopsis ++
     \\configuration or baseline that cannot be used or written (or, under
     \\--check, a .gnarl that counts otherwise than this one), a path that
     \\could not be read or holds no .zig file, a file that does not parse,
-    \\or an --explain that names no function or more than one. The files
-    \\that could be read are reported either way.
+    \\an --explain that names no function or more than one, or output that
+    \\could not be written. The files that could be read are reported
+    \\either way.
     \\
 ;
 
 /// `Ast` offsets are 32-bit.
 const max_source_bytes = std.math.maxInt(u32);
 
-pub fn main(init: std.process.Init) !u8 {
-    const arena = init.arena.allocator();
+/// An error that ends the run is 2, as every run that could not do its job
+/// is: returned from here it would be 1, which says that --check found
+/// what fails.
+pub fn main(init: std.process.Init) u8 {
     // Streaming, so that when stdout is a file the shell has already
     // written to, the report lands after what is there rather than over it.
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer: Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
+    return command(init, &stdout_writer) catch |err| {
+        std.debug.print("gnarl: {t}\n", .{err});
+        return 2;
+    };
+}
 
+/// Does what the command line asks for, and returns the exit status.
+fn command(init: std.process.Init, stdout_writer: *Io.File.Writer) !u8 {
+    const arena = init.arena.allocator();
     const args = (try init.minimal.args.toSlice(arena))[1..];
     const cwd = Io.Dir.cwd();
     const run = switch (try parseArgs(arena, args)) {
         .run => |run| try settled(arena, init.io, cwd, run),
-        else => |command| return answer(arena, init.io, &stdout_writer, command),
+        else => |asked| return answer(arena, init.io, stdout_writer, asked),
     };
     // Everything said on stderr, kept for the documents that carry it.
     var said: messages.Messages = .{ .arena = arena };
     const settings = try loadConfig(init.gpa, arena, init.io, cwd, run.config, &said) orelse
-        return stopEarly(&stdout_writer, run, said.items.items);
+        return stopEarly(stdout_writer, run, said.items.items);
     const refusal = try judgedOtherwise(arena, run, settings, &said);
     const c: Context = .{
         .gpa = init.gpa,
@@ -183,7 +194,7 @@ pub fn main(init: std.process.Init) !u8 {
         .run = run,
         .settings = settings,
         .said = &said,
-        .stdout_writer = &stdout_writer,
+        .stdout_writer = stdout_writer,
     };
     if (refusal) |r| return refuseCheck(c, r);
     try noteOutside(c);
@@ -248,46 +259,47 @@ fn exists(c: Context, path: []const u8) !bool {
 
 /// A command that is not a run: the usage, the version, the skill, or why
 /// the command line cannot be run.
-fn answer(arena: std.mem.Allocator, io: Io, stdout_writer: *Io.File.Writer, command: Command) !u8 {
-    const out = &stdout_writer.interface;
-    switch (command) {
+fn answer(arena: std.mem.Allocator, io: Io, stdout_writer: *Io.File.Writer, asked: Command) u8 {
+    var installed: []const u8 = "";
+    switch (asked) {
         .run => unreachable,
-        .help => try out.writeAll(usage),
-        .version => try out.print("gnarl {s}\n", .{build_options.version}),
-        .skill => |what| return printSkill(arena, io, stdout_writer, what),
+        .help, .version => {},
+        .skill => |what| if (what == .install) {
+            installed = skill.install(arena, io, what.install) catch |err| {
+                std.debug.print("gnarl: {s}: {t}\n", .{ what.install, err });
+                return 2;
+            };
+        },
         .usage_error => |message| {
             if (message.len > 0) std.debug.print("gnarl: {s}\n\n", .{message});
             std.debug.print("{s}", .{synopsis_and_more});
             return 2;
         },
     }
-    out.flush() catch |err| return closedEarly(err, stdout_writer, 0);
+    writeAnswer(&stdout_writer.interface, asked, installed) catch |err| return closedEarly(err, stdout_writer, 0);
     return 0;
 }
 
-/// `gnarl skill`: prints what of the guide was asked for, or installs the
-/// stub. Returns the exit status.
-fn printSkill(arena: std.mem.Allocator, io: Io, stdout_writer: *Io.File.Writer, what: Skill) !u8 {
-    const out = &stdout_writer.interface;
-    switch (what) {
-        // Without the blank line under it in the guide, before the first topic.
-        .short => try out.writeAll(skill.short[0 .. skill.short.len - 1]),
-        .all => try out.writeAll(skill.text),
-        // Checked when parsed. A blank line between two, as in the guide.
-        .topics => |wanted| for (wanted, 0..) |name, i| {
-            if (i > 0) try out.writeByte('\n');
-            try out.print("{s}\n", .{std.mem.trimEnd(u8, skill.topicOf(name).?, "\n")});
-        },
-        .install => |dir| {
-            const path = skill.install(arena, io, dir) catch |err| {
-                std.debug.print("gnarl: {s}: {t}\n", .{ dir, err });
-                return 2;
-            };
-            try out.print("{s}\n", .{path});
+/// Writes what was `asked` for: of the skill, the stub's path when it was
+/// `installed`, or what of the guide was named.
+fn writeAnswer(out: *Io.Writer, asked: Command, installed: []const u8) Io.Writer.Error!void {
+    switch (asked) {
+        .run, .usage_error => unreachable,
+        .help => try out.writeAll(usage),
+        .version => try out.print("gnarl {s}\n", .{build_options.version}),
+        .skill => |what| switch (what) {
+            // Without the blank line under it in the guide, before the first topic.
+            .short => try out.writeAll(skill.short[0 .. skill.short.len - 1]),
+            .all => try out.writeAll(skill.text),
+            // Checked when parsed. A blank line between two, as in the guide.
+            .topics => |wanted| for (wanted, 0..) |name, i| {
+                if (i > 0) try out.writeByte('\n');
+                try out.print("{s}\n", .{std.mem.trimEnd(u8, skill.topicOf(name).?, "\n")});
+            },
+            .install => try out.print("{s}\n", .{installed}),
         },
     }
-    out.flush() catch |err| return closedEarly(err, stdout_writer, 0);
-    return 0;
+    try out.flush();
 }
 
 /// What every kind of run reads from and writes to.
@@ -1094,12 +1106,13 @@ const Forecast = struct {
 };
 
 /// A reader that stops early, as `gnarl src | head` does, closes the pipe:
-/// that ends the report quietly, with the status it would have had. Any
-/// other failure to write is an error.
-fn closedEarly(err: Io.Writer.Error, stdout_writer: *const Io.File.Writer, status: u8) !u8 {
-    const cause = stdout_writer.err orelse return err;
+/// that ends the output quietly, with the status it would have had. Any
+/// other failure to write is said, and is 2.
+fn closedEarly(err: Io.Writer.Error, stdout_writer: *const Io.File.Writer, status: u8) u8 {
+    const cause = stdout_writer.err orelse err;
     if (cause == error.BrokenPipe) return status;
-    return cause;
+    std.debug.print("gnarl: stdout: {t}\n", .{cause});
+    return 2;
 }
 
 /// Says in `said` where `tree` does not parse and why.
@@ -2188,7 +2201,7 @@ test "--diff: with the work tree in CRLF and the commit in LF, only what was edi
     ++ thresholds_line, "");
 }
 
-test "a reader that stops early ends the report quietly" {
+test "a reader that stops early ends the output quietly; stdout that cannot be written is said, and exits 2" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2199,23 +2212,57 @@ test "a reader that stops early ends the report quietly" {
     defer source.deinit(gpa);
     for (0..4000) |i| try source.print(gpa, "fn f{d}() void {{}}\n", .{i});
     try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = source.items });
+    // One critical function, for --check to fail.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try source.appendSlice(gpa, try branchy(arena_state.allocator(), "worst", 40));
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = source.items });
+
+    for ([_]struct { []const []const u8, u8 }{
+        .{ &.{ "--all", "a.zig" }, 0 },
+        .{ &.{ "--check", "--json", "b.zig" }, 1 },
+        .{ &.{ "--files", "a.zig" }, 0 },
+        .{ &.{ "--explain", "a.zig:1" }, 0 },
+        .{ &.{"--help"}, 0 },
+        .{ &.{"--version"}, 0 },
+        .{ &.{"skill"}, 0 },
+        .{ &.{ "skill", "--all" }, 0 },
+        .{ &.{ "skill", "counts", "output" }, 0 },
+    }) |case| {
+        const argv, const status = case;
+        errdefer std.debug.print("gnarl {s}\n", .{argv[0]});
+        // Its reader gone.
+        try expectUnwritten(tmp.dir, argv, null, "", status);
+        // A file that is open to be read alone.
+        var read_only = try tmp.dir.openFile(io, "a.zig", .{});
+        defer read_only.close(io);
+        try expectUnwritten(tmp.dir, argv, read_only, "gnarl: stdout: NotOpenForWriting\n", 2);
+    }
+}
+
+/// Runs gnarl in `dir` with `stdout`, or a pipe no one reads for null, and
+/// checks what it says of that and how it exits.
+fn expectUnwritten(dir: Io.Dir, argv: []const []const u8, stdout: ?Io.File, stderr: []const u8, status: u8) !void {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
     const exe = try Io.Dir.cwd().realPathFileAlloc(io, test_options.gnarl_exe, gpa);
     defer gpa.free(exe);
-
+    const full = try std.mem.concat(gpa, []const u8, &.{ &.{exe}, argv });
+    defer gpa.free(full);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ exe, "--all", "a.zig" },
-        .cwd = .{ .dir = tmp.dir },
-        .stdout = .pipe,
+        .argv = full,
+        .cwd = .{ .dir = dir },
+        .stdout = if (stdout) |file| .{ .file = file } else .pipe,
         .stderr = .pipe,
     });
-    child.stdout.?.close(io);
+    if (child.stdout) |pipe| pipe.close(io);
     child.stdout = null;
     var buffer: [1024]u8 = undefined;
     var stderr_reader = child.stderr.?.reader(io, &buffer);
-    const stderr = try stderr_reader.interface.allocRemaining(gpa, .limited(1 << 20));
-    defer gpa.free(stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
-    try std.testing.expectEqualStrings("", stderr);
+    const said = try stderr_reader.interface.allocRemaining(gpa, .limited(1 << 20));
+    defer gpa.free(said);
+    try std.testing.expectEqualStrings(stderr, said);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = status }, try child.wait(io));
 }
 
 test "--json: the same rows, for a program to read" {
