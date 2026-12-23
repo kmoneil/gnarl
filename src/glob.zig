@@ -9,6 +9,8 @@
 const std = @import("std");
 const isSep = std.Io.Dir.path.isSep;
 
+const sequenceAt = @import("utf8.zig").sequenceAt;
+
 /// The longest pattern `match` takes, in bytes.
 pub const max_len = 4096;
 
@@ -25,15 +27,23 @@ pub fn match(pattern: []const u8, path: []const u8) bool {
     var next: Places = .{ .pattern = pattern, .bits = buffers[1][0..words] };
     now.clear();
     now.enter(0);
-    for (path) |c| {
+    var at: usize = 0;
+    while (at < path.len) {
+        const c = firstOf(path[at..]);
         next.clear();
         for (now.bits, 0..) |word, w| {
             var left = word;
             while (left != 0) : (left &= left - 1) next.read(w * 64 + @ctz(left), c);
         }
         std.mem.swap(Places, &now, &next);
+        at += c.len;
     }
     return now.has(pattern.len);
+}
+
+/// The first character of `text`, or its first byte when that begins none.
+fn firstOf(text: []const u8) []const u8 {
+    return text[0 .. sequenceAt(text, 0) orelse 1];
 }
 
 /// A set of places in a pattern, each the start of a character, a `*` or a
@@ -57,9 +67,9 @@ const Places = struct {
         p.bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
     }
 
-    /// Adds where the path's byte `c`, read at the place `i`, leads. The
-    /// places are read in order, so those they enter are in order too.
-    fn read(p: *Places, i: usize, c: u8) void {
+    /// Adds where the path's character `c`, read at the place `i`, leads.
+    /// The places are read in order, so those they enter are in order too.
+    fn read(p: *Places, i: usize, c: []const u8) void {
         const rest = p.pattern[i..];
         if (std.mem.startsWith(u8, rest, "**")) {
             p.add(i);
@@ -67,10 +77,10 @@ const Places = struct {
             // only where it matches nothing.
             p.enter(i + 2);
         } else if (std.mem.startsWith(u8, rest, "*")) {
-            if (isSep(c)) return;
+            if (isSep(c[0])) return;
             p.add(i);
             p.enter(i + 1);
-        } else if (rest.len > 0 and matchesOne(rest[0], c)) p.enter(i + 1);
+        } else if (taken(rest, c)) |n| p.enter(i + n);
     }
 
     /// Adds the place `start`, come to with nothing of it matched yet, and
@@ -94,13 +104,15 @@ const Places = struct {
     }
 };
 
-/// Whether the pattern byte `p` matches the path byte `c`: `?` any but a
+/// How many bytes at the start of `pattern`, which is at no star, match
+/// the path's character `c`; null when they do not. `?` matches any but a
 /// separator, `/` any separator, anything else itself.
-fn matchesOne(p: u8, c: u8) bool {
-    return switch (p) {
-        '?' => !isSep(c),
-        '/' => isSep(c),
-        else => p == c,
+fn taken(pattern: []const u8, c: []const u8) ?usize {
+    if (pattern.len == 0) return null;
+    return switch (pattern[0]) {
+        '?' => if (isSep(c[0])) null else 1,
+        '/' => if (isSep(c[0])) 1 else null,
+        else => if (std.mem.startsWith(u8, pattern, c)) c.len else null,
     };
 }
 
@@ -161,21 +173,23 @@ const spelled_out = struct {
         if (pattern.len == 0) return path.len == 0;
         if (std.mem.startsWith(u8, pattern, "**")) return anyDepth(pattern[2..], path);
         if (pattern[0] == '*') return withinSegment(pattern[1..], path);
-        return path.len > 0 and matchesOne(pattern[0], path[0]) and spelled_out.whole(pattern[1..], path[1..]);
+        if (path.len == 0) return false;
+        const c = firstOf(path);
+        const n = taken(pattern, c) orelse return false;
+        return spelled_out.whole(pattern[n..], path[c.len..]);
     }
 
     fn anyDepth(rest: []const u8, path: []const u8) bool {
         if (rest.len > 0 and rest[0] == '/' and spelled_out.whole(rest[1..], path)) return true;
-        for (0..path.len + 1) |i| if (spelled_out.whole(rest, path[i..])) return true;
-        return false;
+        var left = path;
+        while (left.len > 0) : (left = left[firstOf(left).len..]) if (spelled_out.whole(rest, left)) return true;
+        return spelled_out.whole(rest, left);
     }
 
     fn withinSegment(rest: []const u8, path: []const u8) bool {
-        for (0..path.len + 1) |i| {
-            if (spelled_out.whole(rest, path[i..])) return true;
-            if (i < path.len and isSep(path[i])) break;
-        }
-        return false;
+        var left = path;
+        while (left.len > 0 and !isSep(left[0])) : (left = left[firstOf(left).len..]) if (spelled_out.whole(rest, left)) return true;
+        return spelled_out.whole(rest, left);
     }
 };
 
@@ -196,6 +210,23 @@ fn nthText(alphabet: []const u8, n: usize, buffer: []u8) []const u8 {
     return buffer[0..len];
 }
 
+/// At most `most` of `from` at random, joined, written to `buffer`.
+fn pieces(random: std.Random, from: []const []const u8, most: usize, buffer: []u8) []const u8 {
+    var out: std.ArrayList(u8) = .initBuffer(buffer);
+    for (0..random.intRangeAtMost(usize, 0, most)) |_| out.appendSliceAssumeCapacity(from[random.uintLessThan(usize, from.len)]);
+    return out.items;
+}
+
+test "? is one character, however many bytes it takes" {
+    try std.testing.expect(match("src/?.zig", "src/ü.zig"));
+    try std.testing.expect(match("src/?.zig", "src/\u{1F600}.zig"));
+    try std.testing.expect(!match("src/??.zig", "src/ü.zig"));
+    try std.testing.expect(match("*ü?/ü*", "aüb/ü"));
+    try std.testing.expect(!match("ü", "\u{fd}"));
+    // A byte of no character is one of its own.
+    try std.testing.expect(match("?.zig", "\xff.zig"));
+}
+
 test "match: as spelled out, for every short pattern and path, and for longer ones at random" {
     var pattern_buffer: [24]u8 = undefined;
     var path_buffer: [24]u8 = undefined;
@@ -208,10 +239,8 @@ test "match: as spelled out, for every short pattern and path, and for longer on
     const random = random_state.random();
     var matched: usize = 0;
     for (0..40_000) |_| {
-        const pattern = pattern_buffer[0..random.intRangeAtMost(usize, 0, 10)];
-        for (pattern) |*c| c.* = "aab/***?"[random.uintLessThan(usize, 8)];
-        const path = path_buffer[0..random.intRangeAtMost(usize, 0, 12)];
-        for (path) |*c| c.* = "aaab/"[random.uintLessThan(usize, 5)];
+        const pattern = pieces(random, &.{ "a", "a", "ü", "/", "*", "**", "*", "?" }, 8, &pattern_buffer);
+        const path = pieces(random, &.{ "a", "a", "ü", "b", "/" }, 12, &path_buffer);
         try expectSame(pattern, path);
         matched += @intFromBool(match(pattern, path));
     }

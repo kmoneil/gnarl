@@ -49,10 +49,12 @@ A `path:line` needs no path besides: gnarl reads only that file.
 | `--function <function>` | List only this function, whatever its numbers. May be given more than once. |
 | `--format <format>` | `text` (the default), `md`, `json`, `xml`, `csv` or `tsv`. |
 | `--json` | The same as `--format json`. |
+| `--` | Take each argument after it as a path: `gnarl -- -x.zig`. |
 
-Hidden files and directories, `zig-out` and `zig-pkg` are skipped unless
-named outright. So is a symbolic link: what it leads to is read where it
-is.
+Hidden files and directories, `zig-out`, `zig-pkg` and `zig-cache` are
+skipped unless named outright. So is a symbolic link: what it leads to is
+read where it is. So is a repository inside a git work tree, a submodule
+or a clone, as git lists nothing in it: `gnarl . vendor/lib` reads it too.
 
 Paths are printed relative to the current directory, and the globs of
 `complexity.zon` and the entries of a baseline are written that way. A path
