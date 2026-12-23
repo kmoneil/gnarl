@@ -547,7 +547,7 @@ test "every node is reached from the root exactly once, in source that has a nod
 }
 
 /// Walks `tree` from the root and asserts each node is visited once.
-pub fn expectReachesAll(gpa: Allocator, tree: *const Ast) !void {
+fn expectReachesAll(gpa: Allocator, tree: *const Ast) !void {
     const seen = try gpa.alloc(bool, tree.nodes.len);
     defer gpa.free(seen);
     @memset(seen, false);

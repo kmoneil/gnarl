@@ -21,6 +21,7 @@ pub const Count = struct {
 
 /// The parameters of `function`. A test block has none.
 pub fn count(tree: *const Ast, function: functions.Function) Count {
+    // Only a list of each parameter could run out of memory.
     return walk(tree, function, null) catch unreachable;
 }
 
@@ -74,7 +75,7 @@ pub const Weight = struct { u32, []const u8 };
 fn weighParam(tree: *const Ast, function: functions.Function, param: Ast.full.FnProto.Param, first: bool) Weight {
     const type_expr = param.type_expr orelse return switch (tree.tokenTag(param.anytype_ellipsis3.?)) {
         .keyword_anytype => .{ 2, "anytype: a contract the signature does not spell out" },
-        // `...` is only for extern functions, which have no body.
+        // `...`: what is past the named ones, which `@cVaArg` reads.
         else => .{ 0, "variadic" },
     };
     return weigh(tree, function, type_expr, first);

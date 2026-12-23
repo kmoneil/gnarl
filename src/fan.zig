@@ -18,6 +18,7 @@ const Writer = std.Io.Writer;
 
 const children = @import("children.zig");
 const formats = @import("formats.zig");
+const plural = formats.plural;
 const Code = formats.Code;
 const messages = @import("messages.zig");
 const Message = messages.Message;
@@ -195,10 +196,6 @@ fn writeMarkdownRows(w: *Writer, listed: []const File) Writer.Error!void {
         if (globs) if (f.glob) |g| try w.print(" {f} |", .{Code{ .text = g }}) else try w.writeAll(" |");
         try w.print(" {f} |\n", .{Code{ .text = f.path }});
     }
-}
-
-fn plural(n: usize) []const u8 {
-    return if (n == 1) "" else "s";
 }
 
 fn writeJson(w: *Writer, files: []const File, c: Context) Writer.Error!void {

@@ -540,13 +540,15 @@ test "collect: in a git work tree, what git ignores is left out; named outright,
         if (std.Io.Dir.path.dirname(file[0])) |parent| try tmp.dir.createDirPath(io, parent);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
+    var proj = try tmp.dir.openDir(io, "proj", .{});
+    defer proj.close(io);
     for ([_][]const []const u8{
         &.{ "git", "init", "-q" },
         // Tracked though its directory is ignored, and tracked then
         // deleted from the work tree.
         &.{ "git", "add", "-f", "kept/forced.zig", "gone.zig" },
     }) |argv| {
-        const r = try std.process.run(arena, io, .{ .argv = argv, .cwd = .{ .dir = try tmp.dir.openDir(io, "proj", .{}) } });
+        const r = try std.process.run(arena, io, .{ .argv = argv, .cwd = .{ .dir = proj } });
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
     }
     try tmp.dir.deleteFile(io, "proj/gone.zig");

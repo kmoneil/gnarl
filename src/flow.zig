@@ -60,7 +60,6 @@ pub fn of(arena: Allocator, tree: *const Ast, function: functions.Function, firs
 const Decl = struct {
     token: Ast.TokenIndex,
     type: []const u8,
-    kind: Kind,
     /// Whether it would count as a parameter; one whose declaration writes
     /// no type is taken to.
     counts: bool = true,
@@ -75,10 +74,6 @@ const Loop = struct {
     /// Where each round starts: a `while`'s condition, a `for`'s body.
     round: Ast.TokenIndex,
 };
-
-/// A capture's name lives only in its own construct, so one in the lines
-/// is never read after them: one of that name there is another's.
-const Kind = enum { param, local, capture };
 
 const Scan = struct {
     arena: Allocator,
@@ -121,7 +116,6 @@ const Scan = struct {
                 try s.declare(.{
                     .token = t,
                     .type = if (param.type_expr) |e| text(tree, e) else "anytype",
-                    .kind = .param,
                     .counts = if (param.type_expr) |e| params.weigh(tree, function, e, leads)[0] > 0 else true,
                 });
             }
@@ -137,7 +131,6 @@ const Scan = struct {
                     try s.declare(.{
                         .token = decl.ast.mut_token + 1,
                         .type = if (decl.ast.type_node.unwrap()) |t| text(tree, t) else "",
-                        .kind = .local,
                         .counts = if (decl.ast.type_node.unwrap()) |t| params.weigh(tree, function, t, false)[0] > 0 else true,
                         .holds = holdsItself(tree, decl),
                     });
@@ -148,7 +141,7 @@ const Scan = struct {
         }
         // Of two with one name, what is declared last is kept.
         std.mem.sort(Ast.TokenIndex, captured.items, {}, std.sort.asc(Ast.TokenIndex));
-        for (captured.items) |t| try s.declare(.{ .token = t, .type = "", .kind = .capture });
+        for (captured.items) |t| try s.declare(.{ .token = t, .type = "" });
     }
 
     /// Appends each name `node` captures: those of an `if` or a loop and
